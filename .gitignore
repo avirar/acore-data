@@ -40,3 +40,6 @@ scripts/_*.json
 
 # LLM eval transcripts (internal; harness is evals/run_eval.py)
 evals/results/
+
+# baker outputs (regenerable)
+data/quest_poi_z_baker/
