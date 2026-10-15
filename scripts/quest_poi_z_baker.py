@@ -1,25 +1,29 @@
 #!/usr/bin/env python3
 """Quest POI Z baker (prototype).
 
-For a curated set of quests, resolves walkable Z candidates for every quest_poi point:
+For a curated set of quests (or --all), resolves walkable Z candidates for every
+quest_poi point:
 
   1. navmesh polys by (x, y) region  -> walkable levels (primary; narrow WMOs included)
   2. creature/GO spawn Zs nearby     -> 1D-clustered semantic anchors (outlier-culled)
   3. quest area triggers             -> exact Z where present
 
-Candidates are clustered by Z, evidence-scored, ranked, and emitted as
-`playerbots_quest_poi_z` rows (rank <= 4 per point, with walkable sample points
-for the runtime attempt-jitter follow-up).
+Points are grouped by navmesh tile so the poly set of each tile group is walked
+once (per-point scans made the full bake take days). Candidates are clustered by
+Z, evidence-scored, ranked, and emitted as `playerbots_quest_poi_z` rows
+(rank <= 4 per point, with walkable sample points for the runtime attempt-jitter
+follow-up).
 
 Accuracy: wherever the quest's own spawn-backed objectives fall within the scan
 radius, their Z is ground truth - the report compares rank-1 against it.
 
-Run:  .venv/bin/python3 scripts/quest_poi_z_baker.py [--out DIR]
+Run:  .venv/bin/python3 scripts/quest_poi_z_baker.py [--all] [--out DIR]
 """
 
 from __future__ import annotations
 
 import argparse
+import bisect
 import csv
 import json
 import math
@@ -40,6 +44,7 @@ CLUSTER_GAP = 8.0           # yd z-gap that splits clusters
 NAV_POLY_MIN = 1            # polys needed to call a level navmesh-walkable
 MAX_RANKS = 4
 MAX_WALK_POINTS = 6
+JSON_LIMIT = 2000           # detailed candidates JSON only below this quest count
 
 # Curated hard set -----------------------------------------------------------
 
@@ -82,8 +87,8 @@ def load_curated_quests() -> dict[int, str]:
 # Geometry helpers -----------------------------------------------------------
 
 def cluster_levels(entries: list[tuple[float, dict]], gap: float) -> list[dict]:
-    """1D-cluster (z, payload) pairs by z with a gap threshold; keep cluster
-    membership. Returns [{zmin, zmax, zmean, items: [payload...]}]."""
+    """1D-cluster (z, payload) pairs by z with a gap threshold. Returns
+    [{zmin, zmax, zmean, items: [payload...]}]."""
     if not entries:
         return []
     entries = sorted(entries, key=lambda e: e[0])
@@ -98,9 +103,9 @@ def cluster_levels(entries: list[tuple[float, dict]], gap: float) -> list[dict]:
             clusters.append(cur)
             cur = {"zmin": z, "zmax": z, "items": [payload]}
         prev = z
-    cur["zmean"] = (cur["zmin"] + cur["zmax"]) / 2.0
     for c in clusters:
         c["zmean"] = (c["zmin"] + c["zmax"]) / 2.0
+    cur["zmean"] = (cur["zmin"] + cur["zmax"]) / 2.0
     clusters.append(cur)
     return clusters
 
@@ -113,12 +118,11 @@ def dist2d(ax, ay, bx, by) -> float:
 
 def load_pois(quest_ids: list[int]) -> list[dict]:
     idlist = ",".join(map(str, quest_ids))
-    rows = sql(f"SELECT p.QuestID, p.id AS PoiIdx, p.ObjectiveIndex, p.MapID, "
+    return sql(f"SELECT p.QuestID, p.id AS PoiIdx, p.ObjectiveIndex, p.MapID, "
                f"pt.Idx2 AS PointIdx, pt.X, pt.Y "
                f"FROM quest_poi p JOIN quest_poi_points pt "
                f"ON pt.QuestID = p.QuestID AND pt.Idx1 = p.id "
                f"WHERE p.QuestID IN ({idlist})")
-    return rows
 
 
 def load_quest_objective_entries(quest_ids: list[int]) -> dict[int, dict]:
@@ -179,21 +183,20 @@ def load_area_triggers(quest_ids: list[int]) -> dict[int, list[dict]]:
     return out
 
 
-def load_spawns_for_map(map_id: int) -> tuple[list, list]:
-    """All creature/GO spawns on the map, x-sorted for bisect windows."""
+def load_spawns_for_map(map_id: int) -> tuple[list, list, list, list]:
+    """All creature/GO spawns on the map, x-sorted, with prebuilt x arrays
+    ((spawns, xs) each) so callers bisect without rebuilding."""
     cre = [(float(r["position_x"]), float(r["position_y"]), float(r["position_z"]), int(r["id"]))
            for r in sql(f"SELECT id, position_x, position_y, position_z FROM creature WHERE map = {map_id}")]
     go = [(float(r["position_x"]), float(r["position_y"]), float(r["position_z"]), int(r["id"]))
           for r in sql(f"SELECT id, position_x, position_y, position_z FROM gameobject WHERE map = {map_id}")]
     cre.sort(key=lambda s: s[0])
     go.sort(key=lambda s: s[0])
-    return cre, go
+    return cre, [s[0] for s in cre], go, [s[0] for s in go]
 
 
-def spawns_in_radius(spawns: list, x: float, y: float, radius: float) -> list:
-    """x-sorted spawn list -> spawns within radius (bisect on x, filter y)."""
-    import bisect
-    xs = [s[0] for s in spawns]
+def spawns_in_radius(xs: list, spawns: list, x: float, y: float, radius: float) -> list:
+    """Prebuilt x-array + x-sorted spawns -> spawns within radius (bisect on x)."""
     lo = bisect.bisect_left(xs, x - radius)
     hi = bisect.bisect_right(xs, x + radius)
     return [s for s in spawns[lo:hi] if abs(s[1] - y) <= radius
@@ -202,39 +205,26 @@ def spawns_in_radius(spawns: list, x: float, y: float, radius: float) -> list:
 
 # Per-point baking -----------------------------------------------------------
 
-def bake_point(x: float, y: float, nav, truth_zs: list[float],
-               trigger_zs: list[float], cre_spawns, go_spawns) -> tuple[list[dict], dict]:
-    """Returns (ranked candidates, diagnostics)."""
-    half = SCAN_RADIUS
-    bounds = Bounds(x - half, y - half, x + half, y + half)
-    mesh = collect_mesh(nav, bounds, max_polys=50000)
+def bake_point(x: float, y: float, near_polys: list, truth_zs: list[float],
+               trigger_zs: list[float], cre_near: list, go_near: list) -> list[dict]:
+    """Ranked candidates for one point from its pre-collected evidence.
 
-    # navmesh levels: cluster poly average heights (radial filter on centroid)
-    nav_levels = []
-    for wpts, avgz in mesh["polys"]:
-        cx = sum(p[0] for p in wpts) / len(wpts)
-        cy = sum(p[1] for p in wpts) / len(wpts)
-        if dist2d(cx, cy, x, y) > half:
-            continue
-        nav_levels.append((avgz, {"cx": cx, "cy": cy, "cz": avgz}))
+    near_polys: [(cx, cy, avgz, wpts)] already within the scan radius.
+    cre_near / go_near: spawns already within the scan radius.
+    """
+    nav_levels = [(avgz, {"cx": cx, "cy": cy, "cz": avgz})
+                  for (cx, cy, avgz, wpts) in near_polys]
     nav_clusters = cluster_levels(nav_levels, CLUSTER_GAP)
 
-    # spawn levels (creature + GO), tagged with quest-relevance
-    spawn_pts = [(s[2], {"entry": s[3], "x": s[0], "y": s[1], "z": s[2], "quest": False})
-                 for s in spawns_in_radius(cre_spawns, x, y, half)]
-    spawn_pts += [(s[2], {"entry": s[3], "x": s[0], "y": s[1], "z": s[2], "quest": False, "go": True})
-                  for s in spawns_in_radius(go_spawns, x, y, half)]
+    spawn_pts = [(s[2], {"entry": s[3], "x": s[0], "y": s[1], "z": s[2]})
+                 for s in cre_near]
+    spawn_pts += [(s[2], {"entry": s[3], "x": s[0], "y": s[1], "z": s[2], "go": True})
+                  for s in go_near]
     spawn_clusters = cluster_levels(spawn_pts, CLUSTER_GAP)
 
-    # merge into final candidates: a candidate = union of levels within gap
-    raw = []
-    for c in nav_clusters:
-        if len(c["items"]) >= NAV_POLY_MIN:
-            raw.append(c["zmean"])
-    for c in spawn_clusters:
-        raw.append(c["zmean"])
-    for z in trigger_zs:
-        raw.append(z)
+    raw = [c["zmean"] for c in nav_clusters if len(c["items"]) >= NAV_POLY_MIN]
+    raw += [c["zmean"] for c in spawn_clusters]
+    raw += list(trigger_zs)
     final = cluster_levels([(z, None) for z in raw], CLUSTER_GAP)
 
     candidates = []
@@ -278,7 +268,7 @@ def bake_point(x: float, y: float, nav, truth_zs: list[float],
                          for it in sorted(nav_hits, key=lambda it: math.hypot(it["cx"] - x, it["cy"] - y))[:MAX_WALK_POINTS]],
         })
 
-    candidates.sort(key=lambda c: (-c["confidence"], c["nav_polys"] * -1))
+    candidates.sort(key=lambda c: (-c["confidence"], -c["nav_polys"]))
     seen_z = set()
     deduped = []
     for c in candidates:
@@ -286,101 +276,153 @@ def bake_point(x: float, y: float, nav, truth_zs: list[float],
             continue
         seen_z.add(c["z"])
         deduped.append(c)
-    return deduped[:MAX_RANKS], {"nav_levels": len(nav_clusters), "spawn_levels": len(spawn_clusters)}
+    return deduped[:MAX_RANKS]
 
 
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--out", default=str(REPO / "data" / "quest_poi_z_baker"))
     ap.add_argument("--max-quests", type=int, default=0)
+    ap.add_argument("--quests", default="",
+                    help="comma-separated quest ids: bake exactly these (tags: cli)")
+    ap.add_argument("--all", action="store_true",
+                    help="bake every quest that has POI points (the full bake)")
     args = ap.parse_args()
+
+    import time as _time
+    t0 = _time.time()
 
     outdir = Path(args.out)
     outdir.mkdir(parents=True, exist_ok=True)
 
-    quests = load_curated_quests()
-    if args.max_quests:
-        quests = dict(list(quests.items())[:args.max_quests])
-    print(f"curated quests: {len(quests)}")
+    if args.quests:
+        quests = {int(q): "cli" for q in args.quests.split(",") if q.strip()}
+    elif args.all:
+        quests = {int(r["QuestID"]): "all"
+                  for r in sql("SELECT DISTINCT QuestID AS QuestID FROM quest_poi")}
+    else:
+        quests = load_curated_quests()
+        if args.max_quests:
+            quests = dict(list(quests.items())[:args.max_quests])
+    print(f"quests: {len(quests)}", flush=True)
 
     obj = load_quest_objective_entries(list(quests))
     droppers = load_dropper_entries({it for o in obj.values() for it in o["items"]})
     enders = load_enders(list(quests))
     triggers = load_area_triggers(list(quests))
+    print(f"loaders done {_time.time() - t0:.0f}s", flush=True)
 
-    # quest -> ground-truth entries (objectives + droppers + enders), per kind
     truth: dict[int, dict] = {}
     for qid, o in obj.items():
-        cre = set(o["cre"]) | set(o["go"])  # go entries are positive here (gameobject table)
-        cre |= {e for it in o["items"] for e in droppers.get(it, set())}
+        cre = set(o["cre"]) | set(o["go"]) | {e for it in o["items"] for e in droppers.get(it, set())}
         cre |= enders.get(qid, set())
-        go = set(o["go"])
-        truth[qid] = {"cre": cre, "go": go}
+        truth[qid] = {"cre": cre, "go": set(o["go"])}
 
     pois = load_pois(list(quests))
-    print(f"POI points: {len(pois)}")
+    print(f"POI points: {len(pois)}", flush=True)
 
-    maps = sorted({int(p["MapID"]) for p in pois})
-    navs: dict[int, NavMesh] = {}
-    spawn_cache: dict[int, tuple] = {}
-    for m in maps:
-        navs[m] = NavMesh(m, coords.get_data_paths()["mmaps"])
-        if not navs[m].has_navmesh:
-            print(f"WARN: no navmesh for map {m}")
-        spawn_cache[m] = load_spawns_for_map(m)
+    by_map: dict[int, list] = defaultdict(list)
+    for p in pois:
+        by_map[int(p["MapID"])].append(p)
 
     report = []
     sql_rows = []
     json_out = []
     hits = misses = notruth = 0
+    done = 0
 
-    for p in pois:
-        qid = int(p["QuestID"])
-        poi_idx = int(p["PoiIdx"])
-        point_idx = int(p["PointIdx"])
-        map_id = int(p["MapID"])
-        px, py = float(p["X"]), float(p["Y"])
-        if map_id not in navs or not navs[map_id].has_navmesh:
+    for map_id in sorted(by_map):
+        map_points = by_map[map_id]
+        nav = NavMesh(map_id, coords.get_data_paths()["mmaps"])
+        if not nav.has_navmesh:
+            print(f"WARN: no navmesh for map {map_id} ({len(map_points)} points skipped)", flush=True)
             continue
+        cre, cre_xs, go, go_xs = load_spawns_for_map(map_id)
 
-        t = truth.get(qid, {"cre": set(), "go": set()})
-        half = SCAN_RADIUS
-        truth_zs = [s[2] for s in spawns_in_radius(spawn_cache[map_id][0], px, py, half)
-                    if s[3] in t["cre"]]
-        truth_zs += [s[2] for s in spawns_in_radius(spawn_cache[map_id][1], px, py, half)
-                     if s[3] in t["go"]]
-        trigger_zs = [tr["z"] for tr in triggers.get(qid, []) if tr["map"] == map_id
-                      and dist2d(tr["x"], tr["y"], px, py) <= half]
+        # group the map's points by navmesh tile so each tile group's polys are
+        # walked exactly once
+        groups: dict[tuple, list] = defaultdict(list)
+        for p in map_points:
+            px, py = float(p["X"]), float(p["Y"])
+            groups[nav.calc_tile_loc((py, 0.0, px))].append(p)
+        print(f"map {map_id}: {len(map_points)} points in {len(groups)} tile groups", flush=True)
 
-        candidates, diag = bake_point(px, py, navs[map_id], truth_zs, trigger_zs,
-                                      spawn_cache[map_id][0], spawn_cache[map_id][1])
+        for tile_key, group in sorted(groups.items()):
+            gx_lo = min(float(p["X"]) for p in group) - SCAN_RADIUS
+            gy_lo = min(float(p["Y"]) for p in group) - SCAN_RADIUS
+            gx_hi = max(float(p["X"]) for p in group) + SCAN_RADIUS
+            gy_hi = max(float(p["Y"]) for p in group) + SCAN_RADIUS
+            try:
+                mesh = collect_mesh(nav, Bounds(gx_lo, gy_lo, gx_hi, gy_hi), max_polys=200000)
+            except Exception as exc:  # polys cap / corrupt tile: skip the group
+                print(f"WARN: tile group {tile_key} skipped: {exc}", flush=True)
+                continue
 
-        entry = {"quest": qid, "poi": poi_idx, "point": point_idx, "map": map_id,
-                 "x": px, "y": py, "truth_z": sorted(set(round(z, 1) for z in truth_zs)),
-                 "candidates": candidates}
-        json_out.append(entry)
+            # polys with centroids, x-sorted for per-point bisect windows
+            gpolys = []
+            for wpts, avgz in mesh["polys"]:
+                cx = sum(p[0] for p in wpts) / len(wpts)
+                cy = sum(p[1] for p in wpts) / len(wpts)
+                gpolys.append((cx, cy, avgz, wpts))
+            gpolys.sort(key=lambda g: g[0])
+            gx_arr = [g[0] for g in gpolys]
 
-        if candidates:
-            best = candidates[0]
-            if truth_zs:
-                delta = min(abs(best["z"] - tz) for tz in truth_zs)
-                if delta <= 6.0:
-                    hits += 1
-                else:
-                    misses += 1
-                report.append([qid, poi_idx, point_idx, map_id, f"{best['z']:.1f}",
-                               f"{min(truth_zs, key=lambda tz: abs(tz - best['z'])):.1f}",
-                               f"{delta:.1f}", best["confidence"], best["evidence"],
-                               quests.get(qid, "")])
-            else:
-                notruth += 1
-                report.append([qid, poi_idx, point_idx, map_id, f"{best['z']:.1f}", "", "",
-                               best["confidence"], best["evidence"], quests.get(qid, "")])
-            for rank, c in enumerate(candidates, start=1):
-                wp = ";".join(f"{w[0]},{w[1]},{w[2]}" for w in c["walkable"])
-                sql_rows.append(
-                    f"({qid},{poi_idx},{point_idx},{map_id},{c['z']:.2f},{rank},"
-                    f"{c['confidence']},'{c['evidence']}',{1 if c['nav_ok'] else 0},'{wp}')")
+            for p in group:
+                qid = int(p["QuestID"])
+                poi_idx = int(p["PoiIdx"])
+                point_idx = int(p["PointIdx"])
+                px, py = float(p["X"]), float(p["Y"])
+
+                t = truth.get(qid, {"cre": set(), "go": set()})
+                cre_near = spawns_in_radius(cre_xs, cre, px, py, SCAN_RADIUS)
+                go_near = spawns_in_radius(go_xs, go, px, py, SCAN_RADIUS)
+                truth_zs = [s[2] for s in cre_near if s[3] in t["cre"]]
+                truth_zs += [s[2] for s in go_near if s[3] in t["go"]]
+                trigger_zs = [tr["z"] for tr in triggers.get(qid, [])
+                              if tr["map"] == map_id and dist2d(tr["x"], tr["y"], px, py) <= SCAN_RADIUS]
+
+                lo = bisect.bisect_left(gx_arr, px - SCAN_RADIUS)
+                hi = bisect.bisect_right(gx_arr, px + SCAN_RADIUS)
+                near_polys = [g for g in gpolys[lo:hi]
+                              if dist2d(g[0], g[1], px, py) <= SCAN_RADIUS]
+
+                candidates = bake_point(px, py, near_polys, truth_zs, trigger_zs,
+                                        cre_near, go_near)
+
+                done += 1
+                if done % 250 == 0:
+                    el = _time.time() - t0
+                    print(f"  {done}/{len(pois)} points, {el:.0f}s elapsed", flush=True)
+
+                entry = {"quest": qid, "poi": poi_idx, "point": point_idx,
+                         "map": map_id, "x": px, "y": py,
+                         "truth_z": sorted(set(round(z, 1) for z in truth_zs)),
+                         "candidates": candidates}
+                json_out.append(entry)
+
+                if candidates:
+                    best = candidates[0]
+                    if truth_zs:
+                        delta = min(abs(best["z"] - tz) for tz in truth_zs)
+                        if delta <= 6.0:
+                            hits += 1
+                        else:
+                            misses += 1
+                        report.append([qid, poi_idx, point_idx, map_id, f"{best['z']:.1f}",
+                                       f"{min(truth_zs, key=lambda tz: abs(tz - best['z'])):.1f}",
+                                       f"{delta:.1f}", best["confidence"], best["evidence"],
+                                       quests.get(qid, "")])
+                    else:
+                        notruth += 1
+                        report.append([qid, poi_idx, point_idx, map_id, f"{best['z']:.1f}", "", "",
+                                       best["confidence"], best["evidence"], quests.get(qid, "")])
+                    for rank, c in enumerate(candidates, start=1):
+                        wp = ";".join(f"{w[0]},{w[1]},{w[2]}" for w in c["walkable"])
+                        sql_rows.append(
+                            f"({qid},{poi_idx},{point_idx},{map_id},{c['z']:.2f},{rank},"
+                            f"{c['confidence']},'{c['evidence']}',{1 if c['nav_ok'] else 0},'{wp}')")
+
+        del nav  # free the map's tile cache before the next map
 
     # outputs ---------------------------------------------------------------
     report.sort(key=lambda r: (-int(r[7]) if r[7] else 0, r[0]))
@@ -389,7 +431,14 @@ def main() -> None:
         w.writerow(["quest", "poi_idx", "point_idx", "map", "best_z", "truth_z", "delta",
                     "confidence", "evidence", "tags"])
         w.writerows(report)
-    (outdir / "quest_poi_z_candidates.json").write_text(json.dumps(json_out, indent=1))
+
+    if json_out and len(json_out) <= 5000:
+        (outdir / "quest_poi_z_candidates.json").write_text(json.dumps(json_out, indent=1))
+    elif json_out:
+        # full bake: compact JSONL (one line per point) to keep the file usable
+        with open(outdir / "quest_poi_z_candidates.jsonl", "w") as f:
+            for entry in json_out:
+                f.write(json.dumps(entry) + "\n")
 
     sql_lines = [
         "-- playerbots_quest_poi_z: baked walkable Z candidates for quest POIs (rank <= 4).",
@@ -418,7 +467,8 @@ def main() -> None:
     (outdir / "playerbots_quest_poi_z.sql").write_text("\n".join(sql_lines) + "\n")
 
     total_truth = hits + misses
-    print(f"\nbaked points: {len(json_out)} (with ground truth: {total_truth})")
+    print(f"\nbaked points: {len(json_out) if json_out else done} (with ground truth: {total_truth})",
+          flush=True)
     if total_truth:
         print(f"rank-1 within 6 yd of spawn truth: {hits}/{total_truth} ({100 * hits / total_truth:.1f}%)")
     print(f"no-ground-truth points (confidence-only): {notruth}")
