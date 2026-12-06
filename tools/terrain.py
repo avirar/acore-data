@@ -7,6 +7,7 @@ area/zone resolution, and uncapped Detour pathfinding equivalent to the
 ``.mmap path`` GM command.
 """
 
+import math
 import os
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -20,6 +21,8 @@ from core.terrain.detour import (
     creature_filter,
     player_filter,
 )
+from core.terrain.dynamic_crossing import validate_dynamic_crossing
+from core.terrain.dynamic_objects import DynamicObjectOverlay, load_map_gameobjects
 from core.terrain.map_reader import (
     LIQUID_TYPE_NO_WATER,
     LIQUID_TYPE_WATER,
@@ -37,6 +40,7 @@ from core.terrain.map_resolver import (
 from core.terrain.mmap_reader import MMapReader
 from core.terrain.path_generator import (
     PATH_TYPE_NAMES,
+    PATHFIND_FARFROMPOLY_START,
     PATHFIND_INCOMPLETE,
     PATHFIND_NOPATH,
     PATHFIND_NORMAL,
@@ -849,6 +853,143 @@ def _path_payload(map_id: int, mode: str, path_type: int, points, poly_refs,
 
 
 # ---------------------------------------------------------------------------
+# dynamic-collision crossing (server Pathfinder.DynamicCrossing simulation)
+# ---------------------------------------------------------------------------
+
+def _parse_go_states(spec: str) -> Dict[int, int]:
+    """Parse 'guid:state,guid:state' overrides for the dynamic overlay."""
+    overrides: Dict[int, int] = {}
+    for pair in (spec or "").split(","):
+        pair = pair.strip()
+        if not pair:
+            continue
+        guid_s, sep, state_s = pair.partition(":")
+        if not sep:
+            raise ValueError(f"Invalid go_states entry {pair!r}, expected 'guid:state'.")
+        overrides[int(guid_s)] = int(state_s)
+    return overrides
+
+
+def _cmd_dynamic_crossing(server, map_id: int, args: dict) -> dict:
+    """Simulate the server's CalculatePath with Pathfinder.DynamicCrossing enabled.
+
+    Runs the navmesh pathfind first (as the server does); when routing fails
+    (NOPATH/INCOMPLETE, not FARFROMPOLY_START) validates the straight line with
+    the ported TryDynamicCrossing against static vmap + dynamic GO collision
+    loaded from the live DB (with optional script-phase state overrides).
+    """
+    x1, y1, z1 = float(args["x1"]), float(args["y1"]), float(args["z1"])
+    x2, y2, z2 = float(args["x2"]), float(args["y2"]), float(args["z2"])
+
+    mode = int(args.get("crossing_mode", 2))
+    if mode not in (0, 1, 2):
+        raise ValueError(f"Invalid crossing_mode: {mode}. Use 0, 1 or 2.")
+    max_distance = float(args.get("max_distance", 60.0))
+    phasemask = int(args.get("phasemask", 1))
+    collision_height = float(args.get("collision_height", DEFAULT_COLLISION_HEIGHT))
+
+    # --- dynamic GO overlay from live DB state (+ optional overrides) ---
+    rows = load_map_gameobjects(map_id)
+    overlay = DynamicObjectOverlay(gameobjects=rows)
+    overrides = _parse_go_states(str(args.get("go_states") or ""))
+    if overrides:
+        overlay.set_state_overrides(overrides)
+
+    resolver = _get_resolver(server, map_id)
+    start = (x1, y1, z1)
+    end = (x2, y2, z2)
+
+    # --- navmesh part (server routing; the fallback only triggers on failure) ---
+    navmesh_part: Optional[dict] = None
+    fallback_triggered = False
+    nav = _get_navmesh(map_id)
+    pg = None
+    if nav.has_navmesh and not args.get("skip_navmesh"):
+        profile = UnitProfile(
+            can_swim=True, can_fly=False, collision_height=collision_height)
+        profile_dict = {
+            "can_swim": True,
+            "can_fly": False,
+            "hover_height": 0.0,
+            "collision_height": collision_height,
+            "collision_width": collision_height,
+        }
+        normalizer = lambda px, py, pz: resolver.update_allowed_position_z(
+            px, py, pz, profile_dict)
+        liquid = lambda px, py, pz: resolver.get_liquid_data(
+            px, py, pz, collision_height)
+        pg = PathGenerator(
+            nav, filt=creature_filter(can_walk=True, can_swim=True),
+            profile=profile, normalizer=normalizer, liquid=liquid)
+        ok = pg.calculate_path(x1, y1, z1, x2, y2, z2)
+        if ok:
+            path_type = pg.path_type
+            names = [name for flag, name in PATH_TYPE_NAMES.items()
+                     if flag and (path_type & flag)]
+            navmesh_part = {
+                "path_type": path_type,
+                "path_type_names": names,
+                "found": not (path_type & PATHFIND_NOPATH),
+                "partial": bool(path_type & PATHFIND_INCOMPLETE),
+                "point_count": len(pg.path_points),
+                "distance": round(pg.path_length, 2),
+            }
+            # Server hook condition (CalculatePath, non-raycast):
+            fallback_triggered = bool(
+                path_type & (PATHFIND_NOPATH | PATHFIND_INCOMPLETE)
+            ) and not bool(path_type & PATHFIND_FARFROMPOLY_START)
+
+    # --- the ported validator itself (always computed for diagnostics) ---
+    crossing = validate_dynamic_crossing(
+        resolver, overlay, start, end, mode=mode, max_distance=max_distance,
+        collision_height=collision_height, phasemask=phasemask)
+
+    if not fallback_triggered:
+        effective = "navmesh" if navmesh_part and navmesh_part["found"] and \
+            not navmesh_part["partial"] else "navmesh_failure"
+        if navmesh_part is None:
+            effective = "validator_only" if crossing["accepted"] else "blocked"
+    elif crossing["accepted"]:
+        effective = "dynamic_crossing"
+    else:
+        effective = "blocked"
+
+    # --- GO context: collision-active objects + anything near the span ---
+    described = overlay.describe(phasemask)
+
+    def _near(d: dict) -> bool:
+        gx, gy = d["position"][0], d["position"][1]
+        return min(math.hypot(gx - x1, gy - y1), math.hypot(gx - x2, gy - y2)) \
+            <= max(max_distance, 20.0)
+
+    gameobjects = {
+        "total_rows": len(rows),
+        "with_model": len(described),
+        "skipped_no_model": overlay.skipped_displays(),
+        "overrides_applied": {str(g): s for g, s in overrides.items()},
+        "objects": [d for d in described if d["collision_active"] or _near(d)],
+    }
+
+    return {
+        "map_id": map_id,
+        "subcommand": "dynamic_crossing",
+        "start": [x1, y1, z1],
+        "end": [x2, y2, z2],
+        "navmesh": navmesh_part,
+        "fallback_triggered": fallback_triggered,
+        "crossing": crossing,
+        "effective_behavior": effective,
+        "gameobjects": gameobjects,
+        "metadata": {
+            "note": "Mirrors the server's Pathfinder.DynamicCrossing hook: navmesh "
+                    "routing first, straight-line dynamic-collision validation only "
+                    "on NOPATH/INCOMPLETE. GO states come from the live DB; pass "
+                    "go_states='guid:state,...' to simulate script phases.",
+        },
+    }
+
+
+# ---------------------------------------------------------------------------
 # tiles / navmesh metadata
 # ---------------------------------------------------------------------------
 
@@ -1062,6 +1203,10 @@ def terrain_tools(server) -> dict:
             float(args["x2"]), float(args["y2"]), float(args["z2"]),
             args,
         )
+    if subcommand == "dynamic_crossing":
+        _check_coord(args, ["mapId", "x1", "y1", "z1", "x2", "y2", "z2"])
+        return _cmd_dynamic_crossing(
+            server, _resolve_map_id(server, args["mapId"]), args)
     if subcommand == "los":
         _check_coord(args, ["mapId", "x1", "y1", "z1", "x2", "y2", "z2"])
         return _cmd_los(
@@ -1085,7 +1230,7 @@ def terrain_tools(server) -> dict:
     valid = [
         "list_maps", "list_tiles", "height", "position", "liquid", "area",
         "coord", "tile_info", "vmap_info", "tile_stats", "map_info",
-        "pathfind", "los", "raycast", "area_map",
+        "pathfind", "dynamic_crossing", "los", "raycast", "area_map",
     ]
     return {"error": f"Unknown subcommand: {subcommand}", "valid_subcommands": valid}
 
@@ -1101,7 +1246,11 @@ def get_schema() -> dict:
             "indoors/outdoors, nearest navmesh poly), liquid, area, coord, "
             "tile_info, vmap_info, tile_stats, map_info, "
             "pathfind (server '.mmap path' semantics; modes smooth|straight|"
-            "raycast, uncapped by default), los, raycast, "
+            "raycast, uncapped by default), dynamic_crossing (simulates the "
+            "server's Pathfinder.DynamicCrossing hook: navmesh routing plus "
+            "straight-line validation against dynamic game object collision "
+            "from the live DB, with GO state overrides for script phases), "
+            "los, raycast, "
             "area_map (obstacle-aware SVG map of a region: navmesh mesh, "
             "labeled creature/gameobject/trigger points, path polylines, "
             "LOS rays)."
@@ -1114,7 +1263,8 @@ def get_schema() -> dict:
                     "enum": [
                         "list_maps", "list_tiles", "height", "position", "liquid",
                         "area", "coord", "tile_info", "vmap_info", "tile_stats",
-                        "map_info", "pathfind", "los", "raycast", "area_map",
+                        "map_info", "pathfind", "dynamic_crossing", "los", "raycast",
+                        "area_map",
                     ],
                     "description": "Terrain subcommand to execute.",
                 },
@@ -1139,12 +1289,12 @@ def get_schema() -> dict:
                     "enum": ["maps", "vmaps", "mmaps"],
                     "description": "Data type for list_tiles/tile_info. Default: 'maps'.",
                 },
-                "x1": {"type": "number", "description": "Start X (pathfind/los/raycast)."},
-                "y1": {"type": "number", "description": "Start Y (pathfind/los/raycast)."},
-                "z1": {"type": "number", "description": "Start Z (pathfind/los/raycast)."},
-                "x2": {"type": "number", "description": "End X (pathfind/los/raycast)."},
-                "y2": {"type": "number", "description": "End Y (pathfind/los/raycast)."},
-                "z2": {"type": "number", "description": "End Z (pathfind/los/raycast)."},
+                "x1": {"type": "number", "description": "Start X (pathfind/dynamic_crossing/los/raycast)."},
+                "y1": {"type": "number", "description": "Start Y (pathfind/dynamic_crossing/los/raycast)."},
+                "z1": {"type": "number", "description": "Start Z (pathfind/dynamic_crossing/los/raycast)."},
+                "x2": {"type": "number", "description": "End X (pathfind/dynamic_crossing/los/raycast)."},
+                "y2": {"type": "number", "description": "End Y (pathfind/dynamic_crossing/los/raycast)."},
+                "z2": {"type": "number", "description": "End Z (pathfind/dynamic_crossing/los/raycast)."},
                 "mode": {
                     "type": "string",
                     "enum": ["smooth", "straight", "raycast"],
@@ -1174,6 +1324,32 @@ def get_schema() -> dict:
                     "type": "number",
                     "description": "Unit collision height for Z offset/normalization "
                                    "(default 2.03128).",
+                },
+                "crossing_mode": {
+                    "type": "number",
+                    "description": "dynamic_crossing only: 0=off, 1=ground/step/liquid "
+                                   "validation, 2=validation + obstacle rays (default 2).",
+                },
+                "max_distance": {
+                    "type": "number",
+                    "description": "dynamic_crossing only: maximum straight-line span in "
+                                   "yards (default 60, practical ceiling 128).",
+                },
+                "phasemask": {
+                    "type": "number",
+                    "description": "dynamic_crossing only: phase mask for dynamic GO "
+                                   "queries (default 1).",
+                },
+                "go_states": {
+                    "type": "string",
+                    "description": "dynamic_crossing only: GO state overrides as "
+                                   "'guid:state,guid:state' to simulate script phases "
+                                   "(e.g. '65631:2' deactivates the Gundrak blocker).",
+                },
+                "skip_navmesh": {
+                    "type": "boolean",
+                    "description": "dynamic_crossing only: skip the navmesh routing part "
+                                   "and just validate the straight line.",
                 },
                 "max_nodes": {
                     "type": "number",
