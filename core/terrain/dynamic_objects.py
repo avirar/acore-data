@@ -117,7 +117,7 @@ class DynamicGameObject:
         "guid", "template_id", "display_id", "name", "go_type", "position",
         "orientation", "state", "phase_mask", "scale", "model_name", "is_wmo",
         "bound_lo", "bound_hi", "rot", "inv_rot", "inv_scale", "world_bound_lo",
-        "world_bound_hi", "_store", "_model",
+        "world_bound_hi", "collision_override", "_store", "_model",
     )
 
     def __init__(self, row: Dict[str, Any], models: Dict[int, Tuple[bool, str, Vec3, Vec3]],
@@ -133,6 +133,7 @@ class DynamicGameObject:
         self.state = int(row["state"])
         self.phase_mask = int(row["phaseMask"])
         self.scale = 1.0
+        self.collision_override: Optional[bool] = None
         self._store = store
         self._model: Optional[Any] = None
 
@@ -176,7 +177,11 @@ class DynamicGameObject:
 
     @property
     def has_collision(self) -> bool:
-        """Server gating: collision active only for READY state or transports."""
+        """Server gating: explicit override wins; else collision active only
+        for READY state or transports (destructibles additionally flip it via
+        EnableCollision - simulate with set_collision_overrides)."""
+        if self.collision_override is not None:
+            return self.collision_override and self.model is not None
         return (self.state == GO_STATE_READY or self.go_type in TRANSPORT_GO_TYPES) \
             and self.model is not None
 
@@ -197,6 +202,7 @@ class DynamicObjectOverlay:
         self._gos: Dict[int, DynamicGameObject] = {}
         self._skipped: List[Dict[str, Any]] = []
         self._state_overrides: Dict[int, int] = {}
+        self._collision_overrides: Dict[int, bool] = {}
         self._active_cache: Dict[int, List[DynamicGameObject]] = {}
         if gameobjects:
             self.set_gameobjects(gameobjects)
@@ -223,6 +229,18 @@ class DynamicObjectOverlay:
             go = self._gos.get(guid)
             if go is not None:
                 go.state = state
+        self._active_cache.clear()
+
+    def set_collision_overrides(self, overrides: Dict[int, bool]) -> None:
+        """Force per-GO collision on/off, independent of the state rule.
+
+        Destructible buildings (type 33) keep goState READY while damaged but
+        get ``EnableCollision(false)`` when destroyed - the server's model mask
+        is the truth, so simulate it explicitly.
+        """
+        self._collision_overrides = {int(g): bool(v) for g, v in overrides.items()}
+        for go in self._gos.values():
+            go.collision_override = self._collision_overrides.get(go.guid)
         self._active_cache.clear()
 
     def gameobject(self, guid: int) -> Optional[DynamicGameObject]:
