@@ -3766,6 +3766,108 @@
           "type": "char const*",
           "sql_column": "filename",
           "notes": "-"
+        },
+        "2": {
+          "name": "Sound_1",
+          "type": "uint32",
+          "sql_column": "Sound_1",
+          "notes": "sound[10] element (header)"
+        },
+        "3": {
+          "name": "Sound_2",
+          "type": "uint32",
+          "sql_column": "Sound_2",
+          "notes": "sound[10] element (header)"
+        },
+        "4": {
+          "name": "Sound_3",
+          "type": "uint32",
+          "sql_column": "Sound_3",
+          "notes": "sound[10] element (header)"
+        },
+        "5": {
+          "name": "Sound_4",
+          "type": "uint32",
+          "sql_column": "Sound_4",
+          "notes": "sound[10] element (header)"
+        },
+        "6": {
+          "name": "Sound_5",
+          "type": "uint32",
+          "sql_column": "Sound_5",
+          "notes": "sound[10] element (header)"
+        },
+        "7": {
+          "name": "Sound_6",
+          "type": "uint32",
+          "sql_column": "Sound_6",
+          "notes": "sound[10] element (header)"
+        },
+        "8": {
+          "name": "Sound_7",
+          "type": "uint32",
+          "sql_column": "Sound_7",
+          "notes": "sound[10] element (header)"
+        },
+        "9": {
+          "name": "Sound_8",
+          "type": "uint32",
+          "sql_column": "Sound_8",
+          "notes": "sound[10] element (header)"
+        },
+        "10": {
+          "name": "Sound_9",
+          "type": "uint32",
+          "sql_column": "Sound_9",
+          "notes": "sound[10] element (header)"
+        },
+        "11": {
+          "name": "Sound_10",
+          "type": "uint32",
+          "sql_column": "Sound_10",
+          "notes": "sound[10] element (header)"
+        },
+        "12": {
+          "name": "GeoBoxMinX",
+          "type": "float",
+          "sql_column": "GeoBoxMinX",
+          "notes": "model bounding box (header: minX)"
+        },
+        "13": {
+          "name": "GeoBoxMinY",
+          "type": "float",
+          "sql_column": "GeoBoxMinY",
+          "notes": "model bounding box (header: minY)"
+        },
+        "14": {
+          "name": "GeoBoxMinZ",
+          "type": "float",
+          "sql_column": "GeoBoxMinZ",
+          "notes": "model bounding box (header: minZ)"
+        },
+        "15": {
+          "name": "GeoBoxMaxX",
+          "type": "float",
+          "sql_column": "GeoBoxMaxX",
+          "notes": "model bounding box (header: maxX)"
+        },
+        "16": {
+          "name": "GeoBoxMaxY",
+          "type": "float",
+          "sql_column": "GeoBoxMaxY",
+          "notes": "model bounding box (header: maxY)"
+        },
+        "17": {
+          "name": "GeoBoxMaxZ",
+          "type": "float",
+          "sql_column": "GeoBoxMaxZ",
+          "notes": "model bounding box (header: maxZ)"
+        },
+        "18": {
+          "name": "ObjectEffectPackageID",
+          "type": "uint32",
+          "sql_column": "ObjectEffectPackageID",
+          "notes": "header comment: transport"
         }
       },
       "reference_notes": "Has ID-like fields that may reference other tables; requires source code inspection to resolve targets",
