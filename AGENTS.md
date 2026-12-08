@@ -204,8 +204,11 @@ aligned with the AzerothCore sources rather than with convenience shortcuts.
   table (json for the viewer, SQL body for the core `navmesh_overlay_patch` table).
   Caveat from 2026-12-08 validation: overlay results are only as good as the deployed
   navmesh bake — check bake provenance and sample walkable polys along structure
-  centerlines before blaming the splice (an older partial bake left walkable holes under
-  intact walls, making base legs wander).
+  centerlines before blaming the splice. Root cause found: the AC `mmaps_generator`
+  never parsed the bake yaml's `objectInjections`, so every bake lacked the runtime-spawned
+  fortress walls entirely (base legs wandered through "holes" that were the missing walls).
+  Conventions for injecting/rebaking: see `.agents/plans/wg-navmesh-overlay/PLAN.md`
+  (round 2) in the core repo.
 
 ## Gotchas
 
