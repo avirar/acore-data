@@ -10,8 +10,9 @@ Each patch describes one dynamic surface: the wall position, a crossing
 direction (perpendicular to the wall line), an anchor on each side, and the
 validated walkable polyline between them. ``side()`` classifies a point by its
 projection on the crossing direction, so patches work for walls running any
-orientation. ``overlay_route`` splices every active patch that bridges the
-query, in order of proximity, concatenating static-navmesh legs between them.
+orientation. ``overlay_route`` splices active patches that bridge the query, in
+proximity order, cuts any loops the greedy chain created, and concatenates
+static-navmesh legs between them.
 """
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
@@ -26,6 +27,31 @@ def load_patches(path: str) -> List[Dict[str, Any]]:
 
 def _dist(a: Sequence[float], b: Sequence[float]) -> float:
     return ((a[0]-b[0])**2 + (a[1]-b[1])**2 + (a[2]-b[2])**2) ** 0.5
+
+
+def _polyline_len(pts: Sequence[Point]) -> float:
+    return sum(_dist(pts[i], pts[i + 1]) for i in range(len(pts) - 1))
+
+
+def _remove_loops(route: Sequence[Point], tol: float = 1.0, min_gap: int = 8) -> List[Point]:
+    """Cut sub-paths between near-identical points.
+
+    A greedy splice can chain breaches that send the route through the same
+    ground twice (a visible circle). Revisiting a point is never optimal, so
+    dropping the sub-path between the two visits is shorter and still valid.
+    """
+    out: List[Point] = []
+    for p in route:
+        match = None
+        for k in range(len(out) - min_gap, -1, -1):
+            if _dist(out[k], p) < tol:
+                match = k
+                break
+        if match is not None:
+            del out[match + 1:]
+        else:
+            out.append(p)
+    return out
 
 
 def _dot(p: Sequence[float], wall: Sequence[float], cd: Sequence[float]) -> float:
@@ -87,51 +113,116 @@ def _closest_idx(pts: Sequence[Point], p: Sequence[float]) -> int:
     return bi
 
 
-def overlay_route(start: Sequence[float], end: Sequence[float],
-                  patches: Sequence[Dict[str, Any]],
-                  leg_fn: Callable[[Sequence[float], Sequence[float]], Optional[List[Point]]],
-                  joint_eps: float = 0.75) -> Optional[List[Point]]:
-    """Splice every active patch that bridges the query, in proximity order.
+def _select_nearest(cur: Sequence[float], end: Sequence[float]):
+    return lambda pt: _dist(cur, patch_oriented(pt, cur, end)[0])
 
-    ``leg_fn(a, b)` returns the static-navmesh route between two points (or
-    None). Returns the combined polyline, or None if no patch bridged (caller
-    keeps the plain navmesh route).
 
-    The patch polyline is CLIPPED to the query span: when an endpoint sits
-    inside the patch anchors (close to the wall), the splice starts/ends at the
-    nearest polyline point instead of backtracking out to the anchor.
-    """
-    route: List[Point] = []
-    cur: Sequence[float] = start
-    used = set()
-    while True:
-        cands = [pt for pt in patches if id(pt) not in used
-                 and patch_oriented(pt, cur, end) is not None]
-        if not cands:
-            break
-        best = min(cands, key=lambda pt: _dist(cur, patch_oriented(pt, cur, end)[0]))
-        near, far, pts = patch_oriented(best, cur, end)
+def _select_cost(cur: Sequence[float], end: Sequence[float]):
+    def key(pt):
+        _near, _far, pts = patch_oriented(pt, cur, end)
         i0 = _closest_idx(pts, cur)
         i1 = _closest_idx(pts, end)
         if i0 > i1:
             i0, i1 = i1, i0
         seg = pts[i0:i1 + 1]
-        if not seg:
+        return _dist(cur, seg[0]) + _polyline_len(seg) + _dist(seg[-1], end)
+    return key
+
+
+def _overlay_route_with(start: Sequence[float], end: Sequence[float],
+                        patches: Sequence[Dict[str, Any]],
+                        leg_fn: Callable[[Sequence[float], Sequence[float]], Optional[List[Point]]],
+                        joint_eps: float, leg_tol: float, select) -> Optional[List[Point]]:
+    route: List[Point] = []
+    cur: Sequence[float] = start
+    used = set()
+    best: Optional[List[Point]] = None
+
+    def consider() -> None:
+        """Route so far plus the plain navmesh leg to end, if that finishes."""
+        nonlocal best
+        leg_b = leg_fn(cur, end)
+        if leg_b is None or _dist(leg_b[-1], end) > leg_tol:
+            return
+        full = list(route)
+        _append(full, leg_b, joint_eps)
+        full = _remove_loops(full)
+        if len(full) >= 2 and (best is None or _polyline_len(full) < _polyline_len(best)):
+            best = full
+
+    done = False
+    while not done:
+        consider()
+        # every further splice only appends points, so once the prefix alone is
+        # longer than the best finished route, no candidate can improve
+        if best is not None and _polyline_len(route) >= _polyline_len(best):
             break
-        leg_a = leg_fn(cur, seg[0])
-        if leg_a is None:
+        cands = [pt for pt in patches if id(pt) not in used
+                 and patch_oriented(pt, cur, end) is not None]
+        if not cands:
             break
-        used.add(id(best))
-        _append(route, leg_a, joint_eps)
-        _append(route, seg, joint_eps)
-        cur = seg[-1]
-        if i1 < len(pts) - 1:
-            # the query ends inside this patch's span; no further patch needed
+        cands.sort(key=select(cur, end))
+        spliced = False
+        for best_pt in cands:
+            _near, _far, pts = patch_oriented(best_pt, cur, end)
+            i0 = _closest_idx(pts, cur)
+            i1 = _closest_idx(pts, end)
+            if i0 > i1:
+                i0, i1 = i1, i0
+            seg = pts[i0:i1 + 1]
+            if not seg:
+                continue
+            leg_a = leg_fn(cur, seg[0])
+            if leg_a is None or _dist(leg_a[-1], seg[0]) > leg_tol:
+                # unreachable from here: try the next candidate instead of
+                # abandoning the overlay. Do not consume it: once another
+                # breach moves `cur`, its approach may become reachable.
+                continue
+            used.add(id(best_pt))
+            _append(route, leg_a, joint_eps)
+            _append(route, seg, joint_eps)
+            cur = seg[-1]
+            spliced = True
+            if i1 < len(pts) - 1:
+                # the query ends inside this patch's span; no further patch needed
+                done = True
             break
-    leg_b = leg_fn(cur, end)
-    if leg_b is not None:
-        _append(route, leg_b, joint_eps)
-    return route if len(route) >= 2 else None
+        if not spliced:
+            break
+    consider()
+    return best
+
+
+def overlay_route(start: Sequence[float], end: Sequence[float],
+                  patches: Sequence[Dict[str, Any]],
+                  leg_fn: Callable[[Sequence[float], Sequence[float]], Optional[List[Point]]],
+                  joint_eps: float = 0.75, leg_tol: float = 6.0) -> Optional[List[Point]]:
+    """Splice active patches that bridge the query.
+
+    Two greedy orders are tried — nearest anchor, and shortest estimated path —
+    and the shorter result wins: nearest-anchor can pick a breach that sits off
+    to the side of the query (a long detour), while the cost order can chain
+    breaches into a zig-zag on some layouts. Loops the greedy chain leaves
+    behind are cut. ``leg_fn(a, b)`` returns the static-navmesh route or None;
+    a leg that stops ``leg_tol`` short of its target is no leg at all, so an
+    approach no complete navmesh leg can reach never splices. Returns None if no
+    patch bridged (the caller keeps the plain navmesh route).
+    """
+    cache: Dict[Any, Any] = {}
+
+    def cached_leg(a, b):
+        k = (tuple(a), tuple(b))
+        if k not in cache:
+            cache[k] = leg_fn(a, b)
+        return cache[k]
+
+    nearest = _overlay_route_with(start, end, patches, cached_leg, joint_eps, leg_tol, _select_nearest)
+    cost = _overlay_route_with(start, end, patches, cached_leg, joint_eps, leg_tol, _select_cost)
+    if nearest is None:
+        return cost
+    if cost is None:
+        return nearest
+    return nearest if _polyline_len(nearest) <= _polyline_len(cost) else cost
 
 
 def overlay_splice(start: Sequence[float], end: Sequence[float],
