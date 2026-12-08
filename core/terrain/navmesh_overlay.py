@@ -13,7 +13,6 @@ projection on the crossing direction, so patches work for walls running any
 orientation. ``overlay_route`` splices every active patch that bridges the
 query, in order of proximity, concatenating static-navmesh legs between them.
 """
-import math
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 Point = Tuple[float, float, float]
@@ -33,36 +32,17 @@ def _dot(p: Sequence[float], wall: Sequence[float], cd: Sequence[float]) -> floa
     return (p[0]-wall[0])*cd[0] + (p[1]-wall[1])*cd[1]
 
 
-def _cross_along_wall(patch: Dict[str, Any], p1: Sequence[float],
-                      p2: Sequence[float]) -> Optional[float]:
-    """Signed distance along the wall line where segment p1->p2 crosses it.
-
-    None when the segment never crosses the wall line (same side, or exactly
-    on it). The wall line is infinite, so this alone does not prove the query
-    really passes through the wall - pair it with the span check below.
-    """
-    wx, wy = patch["wall"][0], patch["wall"][1]
-    cd = patch["cross_dir"]
-    n = (-cd[1], cd[0])          # wall line direction (perpendicular to crossing dir)
-    d1 = (p1[0]-wx)*n[0] + (p1[1]-wy)*n[1]
-    d2 = (p2[0]-wx)*n[0] + (p2[1]-wy)*n[1]
-    s1 = (p1[0]-wx)*cd[0] + (p1[1]-wy)*cd[1]
-    s2 = (p2[0]-wx)*cd[0] + (p2[1]-wy)*cd[1]
-    if (s1 > 0) == (s2 > 0):
-        return None              # same side (or exactly on the line)
-    f = s1 / (s1 - s2)           # crossing fraction along the segment
-    return d1 + (d2 - d1) * f
-
-
 def _bridges(patch: Dict[str, Any], p1: Sequence[float], p2: Sequence[float]) -> bool:
-    """True when segment p1->p2 actually crosses THIS patch's wall span.
+    """True when segment p1->p2 starts and ends on opposite sides of THIS wall line.
 
-    A patch bridges the query only if the segment crosses the wall line within
-    the wall's own extent (half_len), not merely its infinite line - otherwise
-    far-away parallel walls would drag the route across the whole fortress.
+    The criterion is sides, not the straight-line crossing point: a legal route
+    through a breach curves (enter at the gap, walk inside, exit at the next
+    gap), so the query's straight line usually misses the breached span even
+    when the breach is exactly what the route needs. Illegitimate splices are
+    rejected downstream instead: a patch whose crossing cannot be reached by
+    complete navmesh legs never produces a route.
     """
-    t = _cross_along_wall(patch, p1, p2)
-    return t is not None and abs(t) <= patch.get("half_len", 16.0)
+    return side(patch, p1) != side(patch, p2)
 
 
 def side(patch: Dict[str, Any], p: Sequence[float]) -> int:
@@ -75,7 +55,7 @@ def patch_oriented(patch: Dict[str, Any], p1: Sequence[float],
     """Orient the patch so `near` is on p1's side and `far` on p2's.
 
     Returns (near, far, oriented_points) or None when the patch does not
-    bridge this query (same side, or the crossing is outside the wall span).
+    bridge this query (endpoints on the same side of the wall line).
     """
     if not _bridges(patch, p1, p2):
         return None

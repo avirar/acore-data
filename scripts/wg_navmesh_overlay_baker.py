@@ -125,7 +125,7 @@ def _sql_body(patches) -> str:
         "  `wall_z` float NOT NULL,",
         "  `cross_dir_x` float NOT NULL COMMENT 'unit crossing direction: perpendicular to the wall line for WALLs, along the GO facing for doors',",
         "  `cross_dir_y` float NOT NULL,",
-        "  `half_len` float NOT NULL COMMENT 'wall half-span: a query bridges only within +/- half_len along the wall line',",
+        "  `half_len` float NOT NULL COMMENT 'nominal wall half-span (informational; bridging is decided by endpoint sides, not by span)',",
         "  `anchor_a_x` float NOT NULL COMMENT 'solid-ground anchor on the +cross_dir side',",
         "  `anchor_a_y` float NOT NULL,",
         "  `anchor_a_z` float NOT NULL,",
