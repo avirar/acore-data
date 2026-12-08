@@ -196,6 +196,17 @@ aligned with the AzerothCore sources rather than with convenience shortcuts.
   excepted). Golden fixtures recorded in TestTerrainTool cover the
   Stormwind/Searing Gorge cases automatically.
 
+- `core/terrain/navmesh_overlay.py` + `scripts/wg_navmesh_overlay_baker.py`: query-time
+  overlay splice for per-state crossings over breached Wintergrasp structures. Bridging
+  criterion is endpoint SIDES of the wall line, not the straight-line crossing point: a
+  legal breach route curves (enter at the gap, walk inside, exit at the next gap), so the
+  straight line usually misses the breached span. The baker emits the deterministic patch
+  table (json for the viewer, SQL body for the core `navmesh_overlay_patch` table).
+  Caveat from 2026-12-08 validation: overlay results are only as good as the deployed
+  navmesh bake — check bake provenance and sample walkable polys along structure
+  centerlines before blaming the splice (an older partial bake left walkable holes under
+  intact walls, making base legs wander).
+
 ## Gotchas
 
 - Live `*_dbc` overlay tables (`spell_dbc`, `map_dbc`, `item_dbc`…) use the
