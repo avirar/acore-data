@@ -133,28 +133,45 @@ class Nav3DSearch:
 
     # -- validity -----------------------------------------------------------------
 
+    def _ceiling_z(self, x: float, y: float, z: float) -> float:
+        """Lowest surface above z (by doubling probes), or +inf if none
+        within 200yd. get_height(Z) returns the highest surface below Z,
+        so the first probe offset whose result exceeds z+margin brackets
+        the lowest surface above z."""
+        off = 2.0
+        while off <= 200.0:
+            try:
+                hit = self.resolver.get_height(x, y, z + off, True, 400.0)
+            except Exception:
+                return math.inf
+            if hit > z + self.margin:
+                return hit
+            off *= 2.0
+        return math.inf
+
     def _air_valid(self, p: Point) -> bool:
-        # Two probes: floor below the node (highest surface at or under z;
-        # inside a WMO cave that is the cave floor, not the roof) and a
-        # roof probe 2.5yd above (a surface there means the point is
-        # inside solid rock/WMO, however clear it is of the floor).
+        # Air volume between solid spans: floor below z and ceiling above
+        # z, both with body clearance. This is the only test that rejects
+        # points inside a cliff face or rock mass (floor far below, but
+        # solid above within body height) while accepting open cave air
+        # (floor and ceiling both real, clearance on both sides).
         key = (round(p[0] * 2) / 2, round(p[1] * 2) / 2, round(p[2] * 2) / 2)
         probe = self._probe_cache.get(key)
         if probe is None:
             try:
                 floor = self.resolver.get_height(p[0], p[1], p[2], True, 400.0)
-                roof = self.resolver.get_height(p[0], p[1], p[2] + 2.5, True, 50.0)
+                ceiling = self._ceiling_z(p[0], p[1], p[2])
             except Exception:
-                probe = (VMAP_INVALID_HEIGHT_VALUE, VMAP_INVALID_HEIGHT_VALUE)
+                probe = (VMAP_INVALID_HEIGHT_VALUE, math.inf)
             else:
-                probe = (floor, roof)
+                probe = (floor, ceiling)
             self._probe_cache[key] = probe
-        floor, roof = probe
+        floor, ceiling = probe
         if floor <= VMAP_INVALID_HEIGHT_VALUE / 2:
             return False
-        if roof > VMAP_INVALID_HEIGHT_VALUE / 2 and roof > p[2] + self.margin:
+        if p[2] - floor < self.margin or ceiling - p[2] < 2.5:
             return False
-        return p[2] - floor >= self.margin
+        return True
 
     def _swim_valid(self, p: Point) -> bool:
         liq = self.liquid(p[0], p[1], p[2])
@@ -171,7 +188,9 @@ class Nav3DSearch:
 
     def _segment_valid(self, a: Point, b: Point, valid: Callable[[Point], bool]) -> bool:
         length = _dist(a, b)
-        steps = max(1, int(math.ceil(length / self.cell)))
+        # 2yd sampling: a cliff face thinner than the cell size can sit
+        # between cell-spaced samples and let a shortcut cut through it.
+        steps = max(1, int(math.ceil(length / 2.0)))
         for i in range(1, steps + 1):
             t = i / steps
             if not valid((a[0] + (b[0] - a[0]) * t,
@@ -319,6 +338,14 @@ class Nav3DSearch:
                         if self.floor_z(p[0], p[1], p[2]) > VMAP_INVALID_HEIGHT_VALUE / 2
                         else p
                         for p in smoothed[1:-1]] + [smoothed[-1]]
+                # The start->first-cell and last-cell->goal hops were never
+                # segment-validated during the search (the search starts at
+                # the snapped cells). If any smoothed segment clips, fall
+                # back to the raw grid path (every step was validated) with
+                # cell endpoints instead of the exact start/goal.
+                if not all(self._segment_valid(smoothed[i - 1], smoothed[i], valid)
+                           for i in range(1, len(smoothed))):
+                    smoothed = [world_of(c) for c in cells]
                 result.ok, result.points = True, smoothed
                 result.distance = sum(_dist(smoothed[i - 1], smoothed[i])
                                       for i in range(1, len(smoothed)))
