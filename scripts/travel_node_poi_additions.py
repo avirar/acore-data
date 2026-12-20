@@ -104,25 +104,24 @@ def is_interior(res: MapResolver, x, y, z) -> bool:
 
 
 def load_poi_rows():
-    """All candidate rows grouped by (QuestId, PoiIdx, MapId).
+    """All objective destination candidates grouped by (QuestId, PoiIdx, ObjectiveIndex, MapId).
 
-    Every ranked row contributes its walkable points: the best-ranked
-    candidate can be a ledge near the ceiling (e.g. quest 12998 rank 1 at
-    z=823) while the objective floor is a lower-ranked candidate (rank 2,
-    z=792). The caller scores candidates by clearance.
+    Rows are final walkable XYZ points; turn-in POIs (ObjectiveIndex -1) are
+    excluded because they are not objective destinations. Synthetic objective
+    rows (PoiIdx 65535) are included.
     """
     rows = sql("""
-        SELECT z.QuestId, z.PoiIdx, z.PointIdx, z.MapId, z.Z, z.`Rank` AS rk,
-               z.Confidence, z.WalkablePoints, p.X, p.Y
-        FROM acore_playerbots.playerbots_quest_poi_z z
-        LEFT JOIN acore_world.quest_poi_points p
-          ON p.QuestID = z.QuestId AND p.Idx1 = z.PoiIdx AND p.Idx2 = z.PointIdx
-        WHERE z.NavmeshOk = 1
-        ORDER BY z.QuestId, z.PoiIdx, z.MapId, z.`Rank`, z.Confidence DESC, z.Id
-    """, db="acore_world")
+        SELECT QuestId, PoiIdx, ObjectiveIndex, MapId, X, Y, Z,
+               `Rank` AS rk, Confidence, Evidence, NavmeshOk
+        FROM acore_playerbots.playerbots_quest_poi_z
+        WHERE NavmeshOk = 1 AND ObjectiveIndex >= 0
+          AND X IS NOT NULL AND Y IS NOT NULL
+        ORDER BY QuestId, PoiIdx, ObjectiveIndex, `Rank`,
+                 Confidence DESC, Id
+    """, db="acore_playerbots")
     groups = {}
     for r in rows:
-        key = (r["QuestId"], r["PoiIdx"], r["MapId"])
+        key = (r["QuestId"], r["PoiIdx"], r["ObjectiveIndex"], r["MapId"])
         groups.setdefault(key, []).append(r)
     return groups
 
@@ -174,7 +173,7 @@ def main():
         return headroom
 
     for key, group in poi_rows.items():
-        map_id = int(key[2])
+        map_id = int(key[3])
         res = resolvers.get(map_id)
         if res is None:
             try:
@@ -185,38 +184,34 @@ def main():
         if res is False:
             continue
         best = None  # (score, confidence, -rank, x, y, z, row)
-        any_points = False
         for r in group:
-            pts = _walkable_points(r["WalkablePoints"])
-            if not pts and r["X"] is not None:
-                pts = [(float(r["X"]), float(r["Y"]), float(r["Z"]))]
-            if not pts:
+            x, y, z = r.get("X"), r.get("Y"), r.get("Z")
+            if x is None or y is None or z is None:
                 stats["no_xy"] += 1
                 continue
-            any_points = True
-            for (x, y, z) in pts:
-                if index.within(map_id, x, y, z, args.min_dist):
-                    stats["near_node"] += 1
-                    continue
-                if not is_interior(res, x, y, z):
-                    stats["not_interior"] += 1
-                    continue
-                score = candidate_score(map_id, res, x, y, z)
-                if score is None:
-                    stats["invalid"] += 1
-                    continue
-                cand_key = (score, r["Confidence"] or 0, -(r["rk"] or 99))
-                if best is None or cand_key > best[0]:
-                    best = (cand_key, x, y, z, r)
+            x, y, z = float(x), float(y), float(z)
+            if index.within(map_id, x, y, z, args.min_dist):
+                stats["near_node"] += 1
+                continue
+            if not is_interior(res, x, y, z):
+                stats["not_interior"] += 1
+                continue
+            score = candidate_score(map_id, res, x, y, z)
+            if score is None:
+                stats["invalid"] += 1
+                continue
+            cand_key = (score, r["Confidence"] or 0, -(r["rk"] or 99))
+            if best is None or cand_key > best[0]:
+                best = (cand_key, x, y, z, r)
         if best is None:
             continue
         stats["candidate"] += 1
         (score, conf, neg_rank), x, y, z, r = best
         cx, cy = int(math.floor(x / args.cluster)), int(math.floor(y / args.cluster))
         ckey = (map_id, cx, cy)
-        cand = {"quest": r["QuestId"], "poi": r["PoiIdx"], "map": map_id,
-                "x": x, "y": y, "z": z, "confidence": conf, "rank": -neg_rank,
-                "score": round(score, 1)}
+        cand = {"quest": r["QuestId"], "poi": r["PoiIdx"], "objective": r["ObjectiveIndex"],
+                "map": map_id, "x": x, "y": y, "z": z, "confidence": conf,
+                "rank": -neg_rank, "score": round(score, 1)}
         prev = clusters.get(ckey)
         if prev is None:
             clusters[ckey] = cand
@@ -234,13 +229,14 @@ def main():
     out.mkdir(parents=True, exist_ok=True)
     rows = sorted(clusters.values(), key=lambda c: (c["map"], c["x"], c["y"]))
     with open(out / f"{args.date}_travel_node_poi_additions.csv", "w", newline="") as fh:
-        w = csv.DictWriter(fh, fieldnames=["id", "map", "x", "y", "z", "quest", "poi", "confidence"])
+        w = csv.DictWriter(fh, fieldnames=["id", "map", "x", "y", "z", "quest", "poi", "objective", "confidence"])
         w.writeheader()
         for i, c in enumerate(rows):
             c["new_id"] = next_id + i
             w.writerow({"id": c["new_id"], "map": c["map"], "x": round(c["x"], 2),
                         "y": round(c["y"], 2), "z": round(c["z"], 2),
-                        "quest": c["quest"], "poi": c["poi"], "confidence": c["confidence"]})
+                        "quest": c["quest"], "poi": c["poi"], "objective": c["objective"],
+                        "confidence": c["confidence"]})
     sql_path = out / f"{args.date}_travel_node_poi_additions.sql"
     lines = [
         "-- Travel nodes for quest POI Z points in interior/underground spaces",
