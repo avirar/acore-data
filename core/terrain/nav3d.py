@@ -162,27 +162,30 @@ class Nav3DSearch:
                 floor = self.resolver.get_height(p[0], p[1], p[2], True, 400.0)
                 ceiling = self._ceiling_z(p[0], p[1], p[2])
             except Exception:
-                probe = (VMAP_INVALID_HEIGHT_VALUE, math.inf)
+                probe = (VMAP_INVALID_HEIGHT_VALUE, math.inf, True)
             else:
-                probe = (floor, ceiling)
+                # Horizontal body clearance, cached with the probes: no
+                # VMAP surface within 1yd in the four cardinal directions.
+                # Without this, paths hug tunnel walls and clip on any
+                # protrusion the floor/ceiling probes cannot see.
+                wall_ok = True
+                hit_fn = getattr(self.resolver, "get_object_hit_pos", None)
+                if hit_fn is not None:
+                    for dx, dy in ((1.0, 0.0), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0)):
+                        try:
+                            if hit_fn(p[0], p[1], p[2], p[0] + dx, p[1] + dy, p[2])[0]:
+                                wall_ok = False
+                                break
+                        except Exception:
+                            pass
+                probe = (floor, ceiling, wall_ok)
             self._probe_cache[key] = probe
-        floor, ceiling = probe
+        floor, ceiling, wall_ok = probe
         if floor <= VMAP_INVALID_HEIGHT_VALUE / 2:
             return False
         if p[2] - floor < self.margin or ceiling - p[2] < 2.5:
             return False
-        # Horizontal body clearance: no VMAP surface within 1yd in the
-        # four cardinal directions. Without this, paths hug tunnel walls
-        # and clip on any protrusion the floor/ceiling probes cannot see.
-        hit_fn = getattr(self.resolver, "get_object_hit_pos", None)
-        if hit_fn is not None:
-            for dx, dy in ((1.0, 0.0), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0)):
-                try:
-                    if hit_fn(p[0], p[1], p[2], p[0] + dx, p[1] + dy, p[2])[0]:
-                        return False
-                except Exception:
-                    pass
-        return True
+        return wall_ok
 
     def _swim_valid(self, p: Point) -> bool:
         liq = self.liquid(p[0], p[1], p[2])
