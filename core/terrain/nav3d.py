@@ -197,6 +197,19 @@ class Nav3DSearch:
                           a[1] + (b[1] - a[1]) * t,
                           a[2] + (b[2] - a[2]) * t)):
                 return False
+        # Floor+ceiling probes cannot see a horizontal wall beside the
+        # segment. A VMAP raycast (the server's own collision) catches
+        # those on long legs. Short grid steps skip it: at 4yd spacing a
+        # raycast has no clearance inflation, so steps next to a cliff
+        # ledge all "clip" and the search dead-ends at the start.
+        if length > 8.0:
+            hit_fn = getattr(self.resolver, "get_object_hit_pos", None)
+            if hit_fn is not None:
+                try:
+                    if hit_fn(a[0], a[1], a[2], b[0], b[1], b[2])[0]:
+                        return False
+                except Exception:
+                    pass
         return True
 
     def _final_valid(self, p: Point, medium: str) -> bool:
@@ -343,9 +356,19 @@ class Nav3DSearch:
                 # the snapped cells). If any smoothed segment clips, fall
                 # back to the raw grid path (every step was validated) with
                 # cell endpoints instead of the exact start/goal.
-                if not all(self._segment_valid(smoothed[i - 1], smoothed[i], valid)
-                           for i in range(1, len(smoothed))):
-                    smoothed = [world_of(c) for c in cells]
+                def _all_valid(pts):
+                    return all(self._segment_valid(pts[i - 1], pts[i], valid)
+                               for i in range(1, len(pts)))
+                if not _all_valid(smoothed):
+                    # First/last hops (exact start/goal -> first/last cell)
+                    # are the usual culprits; retry with snapped cells.
+                    alt = list(smoothed)
+                    if len(alt) > 1:
+                        alt[0], alt[-1] = world_of(start_cell), world_of(goal_cell)
+                    if _all_valid(alt):
+                        smoothed = alt
+                    else:
+                        smoothed = [world_of(c) for c in cells]
                 result.ok, result.points = True, smoothed
                 result.distance = sum(_dist(smoothed[i - 1], smoothed[i])
                                       for i in range(1, len(smoothed)))
