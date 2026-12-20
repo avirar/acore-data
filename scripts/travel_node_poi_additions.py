@@ -37,6 +37,7 @@ sys.path.insert(0, str(ROOT))
 
 from core.api import sql  # noqa: E402
 from core.terrain.map_resolver import MapResolver  # noqa: E402
+from core.terrain.nav3d import Nav3DSearch  # noqa: E402
 
 BUCKET = 200.0
 
@@ -109,8 +110,13 @@ def is_interior(res: MapResolver, x, y, z) -> bool:
 
 
 def load_poi_rows():
-    # Best-ranked row per (QuestId, PoiIdx, MapId): rank ordering is per group;
-    # the first row of each group in Rank order is the selected destination.
+    """All candidate rows grouped by (QuestId, PoiIdx, MapId).
+
+    Every ranked row contributes its walkable points: the best-ranked
+    candidate can be a ledge near the ceiling (e.g. quest 12998 rank 1 at
+    z=823) while the objective floor is a lower-ranked candidate (rank 2,
+    z=792). The caller scores candidates by clearance.
+    """
     rows = sql("""
         SELECT z.QuestId, z.PoiIdx, z.PointIdx, z.MapId, z.Z, z.`Rank` AS rk,
                z.Confidence, z.WalkablePoints, p.X, p.Y
@@ -119,11 +125,11 @@ def load_poi_rows():
           ON p.QuestID = z.QuestId AND p.Idx1 = z.PoiIdx AND p.Idx2 = z.PointIdx
         ORDER BY z.QuestId, z.PoiIdx, z.MapId, z.`Rank`, z.Confidence DESC, z.Id
     """, db="acore_world")
-    best = {}
+    groups = {}
     for r in rows:
         key = (r["QuestId"], r["PoiIdx"], r["MapId"])
-        best.setdefault(key, r)
-    return list(best.values())
+        groups.setdefault(key, []).append(r)
+    return groups
 
 
 def main():
@@ -147,16 +153,33 @@ def main():
     poi_rows = load_poi_rows()
     print(f"POI groups: {len(poi_rows)}")
     resolvers = {}
+    searchers = {}
     clusters = {}  # (map, cx, cy) -> candidate
-    stats = {"no_xy": 0, "near_node": 0, "not_interior": 0, "candidate": 0, "clustered": 0}
-    for r in poi_rows:
-        map_id = int(r["MapId"])
-        pts = _walkable_points(r["WalkablePoints"])
-        if not pts and r["X"] is not None:
-            pts = [(float(r["X"]), float(r["Y"]), float(r["Z"]))]
-        if not pts:
-            stats["no_xy"] += 1
-            continue
+    stats = {"no_xy": 0, "near_node": 0, "not_interior": 0, "invalid": 0,
+             "candidate": 0, "clustered": 0}
+
+    def candidate_score(map_id, res, x, y, z):
+        """Clearance score for a floor point; None when unusable.
+
+        A node must sit in open interior air with body clearance on all
+        sides (Nav3D air validity, 1yd walls, ceiling 2.5yd) and is scored
+        by headroom so the open cave floor beats a ledge near the ceiling.
+        """
+        search = searchers.get(map_id)
+        if search is None:
+            search = Nav3DSearch(res, cell_size=4.0)
+            searchers[map_id] = search
+        pz = z + 0.6
+        if not search._air_valid((x, y, pz)):
+            return None
+        ceiling = search._ceiling_z(x, y, pz)
+        headroom = 40.0 if math.isinf(ceiling) else min(ceiling - pz, 40.0)
+        if headroom < 2.5:
+            return None
+        return headroom
+
+    for key, group in poi_rows.items():
+        map_id = int(key[2])
         res = resolvers.get(map_id)
         if res is None:
             try:
@@ -166,30 +189,44 @@ def main():
             resolvers[map_id] = res
         if res is False:
             continue
-        chosen = None
-        for (x, y, z) in pts:
-            if index.within(map_id, x, y, z, args.min_dist):
-                stats["near_node"] += 1
+        best = None  # (score, confidence, -rank, x, y, z, row)
+        any_points = False
+        for r in group:
+            pts = _walkable_points(r["WalkablePoints"])
+            if not pts and r["X"] is not None:
+                pts = [(float(r["X"]), float(r["Y"]), float(r["Z"]))]
+            if not pts:
+                stats["no_xy"] += 1
                 continue
-            if not is_interior(res, x, y, z):
-                stats["not_interior"] += 1
-                continue
-            chosen = (x, y, z)
-            break
-        if chosen is None:
+            any_points = True
+            for (x, y, z) in pts:
+                if index.within(map_id, x, y, z, args.min_dist):
+                    stats["near_node"] += 1
+                    continue
+                if not is_interior(res, x, y, z):
+                    stats["not_interior"] += 1
+                    continue
+                score = candidate_score(map_id, res, x, y, z)
+                if score is None:
+                    stats["invalid"] += 1
+                    continue
+                cand_key = (score, r["Confidence"] or 0, -(r["rk"] or 99))
+                if best is None or cand_key > best[0]:
+                    best = (cand_key, x, y, z, r)
+        if best is None:
             continue
         stats["candidate"] += 1
-        x, y, z = chosen
+        (score, conf, neg_rank), x, y, z, r = best
         cx, cy = int(math.floor(x / args.cluster)), int(math.floor(y / args.cluster))
         ckey = (map_id, cx, cy)
         cand = {"quest": r["QuestId"], "poi": r["PoiIdx"], "map": map_id,
-                "x": x, "y": y, "z": z, "confidence": r["Confidence"] or 0,
-                "rank": r["rk"]}
+                "x": x, "y": y, "z": z, "confidence": conf, "rank": -neg_rank,
+                "score": round(score, 1)}
         prev = clusters.get(ckey)
         if prev is None:
             clusters[ckey] = cand
             stats["clustered"] += 1
-        elif cand["confidence"] > prev["confidence"]:
+        elif (cand["score"], cand["confidence"]) > (prev["score"], prev["confidence"]):
             clusters[ckey] = cand
 
     print(f"stats: {stats}; nodes to add: {len(clusters)}")

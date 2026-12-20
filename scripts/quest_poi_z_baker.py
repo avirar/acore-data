@@ -255,6 +255,11 @@ def bake_point(x: float, y: float, near_polys: list, truth_zs: list[float],
             evid.append(f"spawns={len(spawn_hits)}")
         if nav_hits:
             conf = min(100, conf + min(8, len(nav_hits)))
+        # Spawn evidence marks a real objective floor; without this bonus a
+        # nav-only ledge near the ceiling outranked the actual cave floor
+        # (quest 12998: rank 1 z=829 vs floor rank 2 z=792 with spawns=1).
+        if spawn_hits:
+            conf = min(100, conf + min(6, len(spawn_hits)))
         candidates.append({
             "z": round(zc, 2),
             "nav_polys": len(nav_hits),
@@ -461,7 +466,7 @@ def main() -> None:
     if sql_rows:
         for i in range(0, len(sql_rows), 200):
             sql_lines.append("INSERT INTO `playerbots_quest_poi_z` "
-                             "(QuestId, PoiIdx, PointIdx, MapId, Z, Rank, Confidence, Evidence, "
+                             "(QuestId, PoiIdx, PointIdx, MapId, Z, `Rank`, Confidence, Evidence, "
                              "NavmeshOk, WalkablePoints) VALUES "
                              + ",".join(sql_rows[i:i + 200]) + ";")
     (outdir / "playerbots_quest_poi_z.sql").write_text("\n".join(sql_lines) + "\n")
