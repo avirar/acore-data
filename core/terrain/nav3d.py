@@ -78,6 +78,16 @@ class Nav3DSearch:
         self._floor_cache: dict = {}
         self._ground_cache: dict = {}
         self._probe_cache: dict = {}
+        self._height_cache: dict = {}
+
+    def _height(self, x: float, y: float, z: float, search: float = 400.0) -> float:
+        key = (round(x * 2) / 2, round(y * 2) / 2, round(z * 2) / 2, search)
+        if key not in self._height_cache:
+            try:
+                self._height_cache[key] = self.resolver.get_height(x, y, z, True, search)
+            except Exception:
+                self._height_cache[key] = VMAP_INVALID_HEIGHT_VALUE
+        return self._height_cache[key]
 
     # -- terrain queries (cached) -------------------------------------------------
 
@@ -89,7 +99,7 @@ class Nav3DSearch:
         key = (round(x * 2) / 2, round(y * 2) / 2, round(z * 2) / 2)
         if key not in self._floor_cache:
             try:
-                self._floor_cache[key] = self.resolver.get_height(x, y, z, True, 400.0)
+                self._floor_cache[key] = self._height(x, y, z, 400.0)
             except Exception:
                 self._floor_cache[key] = VMAP_INVALID_HEIGHT_VALUE
         return self._floor_cache[key]
@@ -111,7 +121,7 @@ class Nav3DSearch:
         # highest obstruction: an endpoint inside a WMO cave must stay in
         # the cave, not be lifted out through the roof.
         try:
-            floor = self.resolver.get_height(p[0], p[1], p[2] + DEFAULT_COLLISION_HEIGHT, True, 50.0)
+            floor = self._height(p[0], p[1], p[2] + DEFAULT_COLLISION_HEIGHT, 50.0)
         except Exception:
             return p
         if floor > VMAP_INVALID_HEIGHT_VALUE / 2 and p[2] < floor + self.clearance + 1.0:
@@ -145,7 +155,7 @@ class Nav3DSearch:
         off = 2.0
         while off <= 300.0:
             try:
-                hit = self.resolver.get_height(x, y, z + off, True, 400.0)
+                hit = self._height(x, y, z + off, 400.0)
             except Exception:
                 return math.inf
             if hit > z + self.margin:
@@ -163,7 +173,7 @@ class Nav3DSearch:
         probe = self._probe_cache.get(key)
         if probe is None:
             try:
-                floor = self.resolver.get_height(p[0], p[1], p[2], True, 400.0)
+                floor = self._height(p[0], p[1], p[2], 400.0)
                 ceiling = self._ceiling_z(p[0], p[1], p[2])
             except Exception:
                 probe = (VMAP_INVALID_HEIGHT_VALUE, math.inf, True, True)
@@ -219,9 +229,10 @@ class Nav3DSearch:
 
     def _segment_valid(self, a: Point, b: Point, valid: Callable[[Point], bool]) -> bool:
         length = _dist(a, b)
-        # 2yd sampling: a cliff face thinner than the cell size can sit
-        # between cell-spaced samples and let a shortcut cut through it.
-        steps = max(1, int(math.ceil(length / 2.0)))
+        # Long legs sample every 2yd (a cliff face thinner than the cell
+        # size can sit between cell-spaced samples); short grid steps
+        # only need their endpoints, which validity already checked.
+        steps = max(1, int(math.ceil(length / 2.0))) if length > 8.0 else 1
         for i in range(1, steps + 1):
             t = i / steps
             if not valid((a[0] + (b[0] - a[0]) * t,
