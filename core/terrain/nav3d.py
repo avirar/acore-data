@@ -57,6 +57,7 @@ class Nav3DSearch:
     def __init__(self, resolver, cell_size: float = 2.0, clearance: float = 0.5,
                  margin: float = 0.25, max_expansions: int = 200_000,
                  cruise: float = 40.0, surface_slack: float = 0.5, weight: float = 2.0,
+                 wall_clearance: float = 1.0, ceiling_clearance: float = 2.5,
                  on_progress=None):
         # 4.0 is the C++ kMaxCellSize; up to 8.0 is allowed here for coarse
         # scouting of multi-thousand-yard routes in pure Python.
@@ -75,6 +76,9 @@ class Nav3DSearch:
         # Optional live-visualisation hook: called with (new_visited_world_points,
         # current_world_point_or_None, expanded) as the search progresses.
         self.on_progress = on_progress
+        # Horizontal body clearance (yd) for wall probes; 0.6 is the
+        # largest playable collision radius, 1.0 rejects narrow slots.
+        self.wall_clearance = float(wall_clearance)
         self._floor_cache: dict = {}
         self._ground_cache: dict = {}
         self._probe_cache: dict = {}
@@ -179,15 +183,16 @@ class Nav3DSearch:
                 probe = (VMAP_INVALID_HEIGHT_VALUE, math.inf, True, True)
             else:
                 # Horizontal body clearance, cached with the probes: no
-                # VMAP surface within 1yd in the four cardinal directions.
-                # Without this, paths hug tunnel walls and clip on any
-                # protrusion the floor/ceiling probes cannot see.
+                # VMAP surface within wall_clearance in the four cardinal
+                # directions. Without this, paths hug tunnel walls and
+                # clip on any protrusion the floor/ceiling probes cannot see.
                 wall_ok = True
                 hit_fn = getattr(self.resolver, "get_object_hit_pos", None)
                 if hit_fn is not None:
+                    wc = self.wall_clearance
                     for dx, dy in ((1.0, 0.0), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0)):
                         try:
-                            if hit_fn(p[0], p[1], p[2], p[0] + dx, p[1] + dy, p[2])[0]:
+                            if hit_fn(p[0], p[1], p[2], p[0] + dx * wc, p[1] + dy * wc, p[2])[0]:
                                 wall_ok = False
                                 break
                         except Exception:
@@ -242,17 +247,15 @@ class Nav3DSearch:
                 return False
         # Floor+ceiling probes cannot see a horizontal wall beside the
         # segment. A VMAP raycast (the server's own collision) catches
-        # those on long legs. Short grid steps skip it: at 4yd spacing a
-        # raycast has no clearance inflation, so steps next to a cliff
-        # ledge all "clip" and the search dead-ends at the start.
-        if length > 8.0:
-            hit_fn = getattr(self.resolver, "get_object_hit_pos", None)
-            if hit_fn is not None:
-                try:
-                    if hit_fn(a[0], a[1], a[2], b[0], b[1], b[2])[0]:
-                        return False
-                except Exception:
-                    pass
+        # those on every leg, including short grid steps: the midpoint
+        # vertical probe alone let 4yd steps slip through the pocket wall.
+        hit_fn = getattr(self.resolver, "get_object_hit_pos", None)
+        if hit_fn is not None:
+            try:
+                if hit_fn(a[0], a[1], a[2], b[0], b[1], b[2])[0]:
+                    return False
+            except Exception:
+                pass
         return True
 
     def _final_valid(self, p: Point, medium: str) -> bool:
