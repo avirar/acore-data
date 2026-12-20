@@ -98,12 +98,6 @@ def is_interior(res: MapResolver, x, y, z) -> bool:
         status = res.get_full_terrain_status(x, y, z)
         if not status.outdoors:
             return True
-        tree = res._tree()
-        if tree is not None:
-            from core.terrain.vmap.tree import to_internal
-            tree.ensure_tiles_for_point(x, y, radius=1)
-            if tree.get_location_info(to_internal(x, y, z)) is not None:
-                return True
     except Exception:
         return False
     return False
@@ -123,6 +117,7 @@ def load_poi_rows():
         FROM acore_playerbots.playerbots_quest_poi_z z
         LEFT JOIN acore_world.quest_poi_points p
           ON p.QuestID = z.QuestId AND p.Idx1 = z.PoiIdx AND p.Idx2 = z.PointIdx
+        WHERE z.NavmeshOk = 1
         ORDER BY z.QuestId, z.PoiIdx, z.MapId, z.`Rank`, z.Confidence DESC, z.Id
     """, db="acore_world")
     groups = {}
@@ -167,7 +162,7 @@ def main():
         """
         search = searchers.get(map_id)
         if search is None:
-            search = Nav3DSearch(res, cell_size=4.0)
+            search = Nav3DSearch(res, cell_size=4.0, wall_clearance=0.5)
             searchers[map_id] = search
         pz = z + 0.6
         if not search._air_valid((x, y, pz)):
