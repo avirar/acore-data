@@ -135,11 +135,11 @@ class Nav3DSearch:
 
     def _ceiling_z(self, x: float, y: float, z: float) -> float:
         """Lowest surface above z (by doubling probes), or +inf if none
-        within 200yd. get_height(Z) returns the highest surface below Z,
+        within 300yd. get_height(Z) returns the highest surface below Z,
         so the first probe offset whose result exceeds z+margin brackets
         the lowest surface above z."""
         off = 2.0
-        while off <= 200.0:
+        while off <= 300.0:
             try:
                 hit = self.resolver.get_height(x, y, z + off, True, 400.0)
             except Exception:
@@ -162,7 +162,7 @@ class Nav3DSearch:
                 floor = self.resolver.get_height(p[0], p[1], p[2], True, 400.0)
                 ceiling = self._ceiling_z(p[0], p[1], p[2])
             except Exception:
-                probe = (VMAP_INVALID_HEIGHT_VALUE, math.inf, True)
+                probe = (VMAP_INVALID_HEIGHT_VALUE, math.inf, True, True)
             else:
                 # Horizontal body clearance, cached with the probes: no
                 # VMAP surface within 1yd in the four cardinal directions.
@@ -178,14 +178,27 @@ class Nav3DSearch:
                                 break
                         except Exception:
                             pass
-                probe = (floor, ceiling, wall_ok)
+                # Below the ADT terrain surface, open air must be
+                # enclosed by a surface within 300yd above (a cave roof
+                # or a cliff). Without one, the point is inside solid
+                # rock mass above a lower chamber's floor, however clear
+                # it is of that floor. Above the terrain surface, open
+                # sky is fine.
+                enclosed = True
+                try:
+                    gh = self.resolver.get_grid_height(p[0], p[1])
+                except Exception:
+                    gh = VMAP_INVALID_HEIGHT_VALUE
+                if gh > VMAP_INVALID_HEIGHT_VALUE / 2 and p[2] < gh - 2.5:
+                    enclosed = ceiling <= p[2] + 300.0
+                probe = (floor, ceiling, wall_ok, enclosed)
             self._probe_cache[key] = probe
-        floor, ceiling, wall_ok = probe
+        floor, ceiling, wall_ok, enclosed = probe
         if floor <= VMAP_INVALID_HEIGHT_VALUE / 2:
             return False
         if p[2] - floor < self.margin or ceiling - p[2] < 2.5:
             return False
-        return wall_ok
+        return wall_ok and enclosed
 
     def _swim_valid(self, p: Point) -> bool:
         liq = self.liquid(p[0], p[1], p[2])
