@@ -56,7 +56,8 @@ class Nav3DSearch:
 
     def __init__(self, resolver, cell_size: float = 2.0, clearance: float = 0.5,
                  margin: float = 0.25, max_expansions: int = 200_000,
-                 cruise: float = 40.0, surface_slack: float = 0.5, weight: float = 2.0):
+                 cruise: float = 40.0, surface_slack: float = 0.5, weight: float = 2.0,
+                 on_progress=None):
         # 4.0 is the C++ kMaxCellSize; up to 8.0 is allowed here for coarse
         # scouting of multi-thousand-yard routes in pure Python.
         if not 0.5 <= cell_size <= 8.0:
@@ -71,6 +72,9 @@ class Nav3DSearch:
         # Weighted A* (C++ tile search uses 2.0): far fewer expansions on
         # open routes at the cost of a slightly longer path.
         self.weight = float(weight)
+        # Optional live-visualisation hook: called with (new_visited_world_points,
+        # current_world_point_or_None, expanded) as the search progresses.
+        self.on_progress = on_progress
         self._floor_cache: dict = {}
         self._ground_cache: dict = {}
         self._probe_cache: dict = {}
@@ -358,6 +362,8 @@ class Nav3DSearch:
                 continue
             closed.add(current)
             result.expanded += 1
+            if self.on_progress is not None:
+                self.on_progress([world_of(current)], world_of(current), result.expanded)
             if result.expanded > self.max_expansions:
                 result.error = f"expansion budget {self.max_expansions} exceeded"
                 return result
