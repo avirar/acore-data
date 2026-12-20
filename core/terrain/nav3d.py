@@ -230,9 +230,10 @@ class Nav3DSearch:
     def _segment_valid(self, a: Point, b: Point, valid: Callable[[Point], bool]) -> bool:
         length = _dist(a, b)
         # Long legs sample every 2yd (a cliff face thinner than the cell
-        # size can sit between cell-spaced samples); short grid steps
-        # only need their endpoints, which validity already checked.
-        steps = max(1, int(math.ceil(length / 2.0))) if length > 8.0 else 1
+        # size can sit between cell-spaced samples). Short grid steps
+        # sample the midpoint too: endpoints alone let a step cut a
+        # wall corner between two valid cells.
+        steps = max(1, int(math.ceil(length / 2.0))) if length > 8.0 else 2
         for i in range(1, steps + 1):
             t = i / steps
             if not valid((a[0] + (b[0] - a[0]) * t,
