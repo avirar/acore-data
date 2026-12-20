@@ -337,8 +337,14 @@ class Nav3DSearch:
 
     def _snap(self, p: Point, origin: Tuple[float, float, float],
               valid: Callable[[Point], bool]) -> Optional[Tuple[int, int, int]]:
-        """Nearest valid grid cell to p, scanning outward up to 3 cells."""
+        """Nearest valid grid cell to p, scanning outward up to 3 cells.
+
+        Prefers a cell whose segment from p is clear (valid + raycast):
+        on a WMO deck the nearest valid cell can be inside the structure
+        below the deck, trapping the search where it cannot escape.
+        """
         base = tuple(int(round((p[i] - origin[i]) / self.cell)) for i in range(3))
+        candidates = []
         for radius in range(4):
             for dx in range(-radius, radius + 1):
                 for dy in range(-radius, radius + 1):
@@ -350,8 +356,14 @@ class Nav3DSearch:
                                  origin[1] + cell[1] * self.cell,
                                  origin[2] + cell[2] * self.cell)
                         if valid(world):
-                            return cell
-        return None
+                            candidates.append((_dist(p, world), cell, world))
+        if not candidates:
+            return None
+        candidates.sort(key=lambda item: item[0])
+        for _, cell, world in candidates:
+            if self._segment_valid(p, world, valid):
+                return cell
+        return candidates[0][1]
 
     def _search(self, start: Point, goal: Point, medium: str,
                 valid: Callable[[Point], bool], result: Nav3DResult) -> Nav3DResult:
