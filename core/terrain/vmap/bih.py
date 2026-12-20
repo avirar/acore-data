@@ -2,15 +2,23 @@
 
 from __future__ import annotations
 
+import array
+import math
 import struct
+import sys
 from typing import Callable, List, Tuple
 
-from core.terrain.vmap.math3d import (
-    Vec3,
-    float_to_raw_bits,
-    fuzzy_ne32,
-    int_bits_to_float,
-)
+from core.terrain.vmap.math3d import Vec3
+
+
+def _float_view(bits: List[int]):
+    """Reinterpret uint32 raw float bits as float32 without per-node struct calls."""
+    words = array.array("I", bits)
+    if sys.byteorder != "little":
+        words.byteswap()
+    view = memoryview(words).cast("B").cast("f")
+    # Keep the backing array alive alongside the view.
+    return words, view
 
 MAX_STACK_SIZE = 64
 
@@ -18,13 +26,14 @@ MAX_STACK_SIZE = 64
 class BIH:
     """Bounding Interval Hierarchy used by vmap tree/model files."""
 
-    __slots__ = ("bounds_lo", "bounds_hi", "tree", "objects")
+    __slots__ = ("bounds_lo", "bounds_hi", "tree", "objects", "_tree_words", "_tree_f")
 
     def __init__(self) -> None:
         self.bounds_lo: Vec3 = (0.0, 0.0, 0.0)
         self.bounds_hi: Vec3 = (0.0, 0.0, 0.0)
         self.tree: List[int] = [3 << 30, 0, 0]
         self.objects: List[int] = []
+        self._tree_words, self._tree_f = _float_view(self.tree)
 
     @property
     def prim_count(self) -> int:
@@ -47,6 +56,7 @@ class BIH:
         self.bounds_hi = hi
         self.tree = tree
         self.objects = objects
+        self._tree_words, self._tree_f = _float_view(tree)
         return pos
 
     def intersect_ray(self, origin: Vec3, direction: Vec3, max_dist: float,
@@ -58,20 +68,24 @@ class BIH:
         Returns ``(hit_any, max_dist)``.
         """
         tree = self.tree
+        tree_f = self._tree_f
         objects = self.objects
 
         interval_min = -1.0
         interval_max = -1.0
         inv_dir = [0.0, 0.0, 0.0]
+        blo, bhi = self.bounds_lo, self.bounds_hi
         for i in range(3):
             d = direction[i]
             if d == 0.0:
                 inv_dir[i] = math_copysign_inf(d)
             else:
                 inv_dir[i] = 1.0 / d
-            if fuzzy_ne32(d, 0.0):
-                t1 = (self.bounds_lo[i] - origin[i]) * inv_dir[i]
-                t2 = (self.bounds_hi[i] - origin[i]) * inv_dir[i]
+            # Inlined G3D fuzzyNe32(d, 0.0).
+            if abs(d) > 1e-5 * (abs(d) + 1.0):
+                inv = inv_dir[i]
+                t1 = (blo[i] - origin[i]) * inv
+                t2 = (bhi[i] - origin[i]) * inv
                 if t1 > t2:
                     t1, t2 = t2, t1
                 if t1 > interval_min:
@@ -91,12 +105,12 @@ class BIH:
         offset_front3 = [0, 0, 0]
         offset_back3 = [0, 0, 0]
         for i in range(3):
-            offset_front[i] = float_to_raw_bits(direction[i]) >> 31
-            offset_back[i] = offset_front[i] ^ 1
-            offset_front3[i] = offset_front[i] * 3
-            offset_back3[i] = offset_back[i] * 3
-            offset_front[i] += 1
-            offset_back[i] += 1
+            front = 1 if math.copysign(1.0, direction[i]) < 0.0 else 0
+            back = front ^ 1
+            offset_front[i] = front + 1
+            offset_back[i] = back + 1
+            offset_front3[i] = front * 3
+            offset_back3[i] = back * 3
 
         stack = [(0, 0.0, 0.0)] * MAX_STACK_SIZE
         stack_pos = 0
@@ -111,8 +125,8 @@ class BIH:
                 obj_offset = tn & ~(7 << 29)
                 if not bvh2:
                     if axis < 3:
-                        tf = (int_bits_to_float(tree[node + offset_front[axis]]) - origin[axis]) * inv_dir[axis]
-                        tb = (int_bits_to_float(tree[node + offset_back[axis]]) - origin[axis]) * inv_dir[axis]
+                        tf = (tree_f[node + offset_front[axis]] - origin[axis]) * inv_dir[axis]
+                        tb = (tree_f[node + offset_back[axis]] - origin[axis]) * inv_dir[axis]
                         if tf < interval_min and tb > interval_max:
                             break
                         back = obj_offset + offset_back3[axis]
@@ -145,8 +159,8 @@ class BIH:
                 else:
                     if axis > 2:
                         return hit_any, max_dist
-                    tf = (int_bits_to_float(tree[node + offset_front[axis]]) - origin[axis]) * inv_dir[axis]
-                    tb = (int_bits_to_float(tree[node + offset_back[axis]]) - origin[axis]) * inv_dir[axis]
+                    tf = (tree_f[node + offset_front[axis]] - origin[axis]) * inv_dir[axis]
+                    tb = (tree_f[node + offset_back[axis]] - origin[axis]) * inv_dir[axis]
                     node = obj_offset
                     if tf >= interval_min:
                         interval_min = tf
@@ -174,6 +188,7 @@ class BIH:
             return
 
         tree = self.tree
+        tree_f = self._tree_f
         objects = self.objects
         stack = [0] * MAX_STACK_SIZE
         stack_pos = 0
@@ -187,8 +202,8 @@ class BIH:
                 obj_offset = tn & ~(7 << 29)
                 if not bvh2:
                     if axis < 3:
-                        tl = int_bits_to_float(tree[node + 1])
-                        tr = int_bits_to_float(tree[node + 2])
+                        tl = tree_f[node + 1]
+                        tr = tree_f[node + 2]
                         if tl < p[axis] and tr > p[axis]:
                             break
                         right = obj_offset + 3
@@ -211,8 +226,8 @@ class BIH:
                 else:
                     if axis > 2:
                         return
-                    tl = int_bits_to_float(tree[node + 1])
-                    tr = int_bits_to_float(tree[node + 2])
+                    tl = tree_f[node + 1]
+                    tr = tree_f[node + 2]
                     node = obj_offset
                     if tl > p[axis] or tr < p[axis]:
                         break
@@ -225,7 +240,6 @@ class BIH:
 
 
 def math_copysign_inf(d: float) -> float:
-    import math as _math
-    if d == 0.0 and _math.copysign(1.0, d) < 0:
-        return -_math.inf
-    return _math.inf
+    if d == 0.0 and math.copysign(1.0, d) < 0:
+        return -math.inf
+    return math.inf

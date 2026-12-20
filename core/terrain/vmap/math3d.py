@@ -168,16 +168,19 @@ def ray_intersection_time_aabb(origin: Vec3, direction: Vec3,
     location = [0.0, 0.0, 0.0]
 
     for i in range(3):
-        if origin[i] < lo[i]:
+        o = origin[i]
+        if o < lo[i]:
             location[i] = lo[i]
             inside = False
-            if float_to_raw_bits(direction[i]) != 0:
-                max_t[i] = (lo[i] - origin[i]) / direction[i]
-        elif origin[i] > hi[i]:
+            d = direction[i]
+            if d != 0.0 or math.copysign(1.0, d) < 0.0:
+                max_t[i] = (lo[i] - o) / d
+        elif o > hi[i]:
             location[i] = hi[i]
             inside = False
-            if float_to_raw_bits(direction[i]) != 0:
-                max_t[i] = (hi[i] - origin[i]) / direction[i]
+            d = direction[i]
+            if d != 0.0 or math.copysign(1.0, d) < 0.0:
+                max_t[i] = (hi[i] - o) / d
 
     if inside:
         # collisionLocationForMovingPointFixedAABox returns false; the
@@ -190,7 +193,8 @@ def ray_intersection_time_aabb(origin: Vec3, direction: Vec3,
     if max_t[2] > max_t[which]:
         which = 2
 
-    if float_to_raw_bits(max_t[which]) & 0x80000000:
+    mt = max_t[which]
+    if math.copysign(1.0, mt) < 0.0:
         return math.inf
 
     for i in range(3):
@@ -213,30 +217,45 @@ def intersect_triangle(points, tri, ray_origin: Vec3, ray_dir: Vec3,
     ``tri`` indexes into ``points``; ``distance`` is the current closest hit.
     Returns ``(hit, distance)``.
     """
+    # Inlined vector math: this is the hottest leaf in VMAP raycasts.
     p0 = points[tri[0]]
     p1 = points[tri[1]]
     p2 = points[tri[2]]
 
-    e1 = v_sub(p1, p0)
-    e2 = v_sub(p2, p0)
-    p = v_cross(ray_dir, e2)
-    a = v_dot(e1, p)
+    p0x, p0y, p0z = p0[0], p0[1], p0[2]
+    e1x = p1[0] - p0x
+    e1y = p1[1] - p0y
+    e1z = p1[2] - p0z
+    e2x = p2[0] - p0x
+    e2y = p2[1] - p0y
+    e2z = p2[2] - p0z
+    rdx, rdy, rdz = ray_dir[0], ray_dir[1], ray_dir[2]
 
+    # p = cross(ray_dir, e2)
+    px = rdy * e2z - rdz * e2y
+    py = rdz * e2x - rdx * e2z
+    pz = rdx * e2y - rdy * e2x
+    a = e1x * px + e1y * py + e1z * pz
     if abs(a) < 1e-5:
         return False, distance
 
     f = 1.0 / a
-    s = v_sub(ray_origin, p0)
-    u = f * v_dot(s, p)
+    sx = ray_origin[0] - p0x
+    sy = ray_origin[1] - p0y
+    sz = ray_origin[2] - p0z
+    u = f * (sx * px + sy * py + sz * pz)
     if u < 0.0 or u > 1.0:
         return False, distance
 
-    q = v_cross(s, e1)
-    v = f * v_dot(ray_dir, q)
+    # q = cross(s, e1)
+    qx = sy * e1z - sz * e1y
+    qy = sz * e1x - sx * e1z
+    qz = sx * e1y - sy * e1x
+    v = f * (rdx * qx + rdy * qy + rdz * qz)
     if v < 0.0 or (u + v) > 1.0:
         return False, distance
 
-    t = f * v_dot(e2, q)
+    t = f * (e2x * qx + e2y * qy + e2z * qz)
     if 0.0 < t < distance:
         return True, t
     return False, distance

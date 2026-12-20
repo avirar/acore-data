@@ -196,6 +196,8 @@ class StaticMapTree:
         self.is_tiled = False
         self._loaded_tiles: set = set()
         self._assigned: set = set()
+        self._last_ensure = None
+        self._ensure_box = None
         self._valid = False
         self._load_tree()
 
@@ -268,13 +270,25 @@ class StaticMapTree:
     def ensure_tiles_for_point(self, world_x: float, world_y: float,
                                radius: int = 1) -> None:
         """Load the containing vmap tile and (optionally) its neighbours."""
-        from core.terrain.coords import world_to_gridcoord
+        box = self._ensure_box
+        if box is not None and box[0] <= world_x < box[1] \
+                and box[2] <= world_y < box[3] and box[4] == radius:
+            return
+        from core.terrain.coords import GRID_SIZE, world_to_gridcoord
         c = world_to_gridcoord(world_x, world_y)
         for dx in range(-radius, radius + 1):
             for dy in range(-radius, radius + 1):
                 gx, gy = c.x + dx, c.y + dy
                 if 0 <= gx < 64 and 0 <= gy < 64:
                     self.load_tile(gx, gy)
+        # The covered region is the 3x3 (or radius) block of tiles around
+        # this tile: world_to_gridcoord uses 32 - world/GRID_SIZE.
+        min_x = (32 - (c.x + radius + 1)) * GRID_SIZE
+        max_x = (32 - (c.x - radius)) * GRID_SIZE
+        min_y = (32 - (c.y + radius + 1)) * GRID_SIZE
+        max_y = (32 - (c.y - radius)) * GRID_SIZE
+        self._last_ensure = (c.x, c.y, radius)
+        self._ensure_box = (min_x, max_x, min_y, max_y, radius)
 
     # ---- queries (internal coordinate space) ----
 

@@ -7,11 +7,15 @@ No AzerothCore install needed: the resolver is a fake floor/liquid field.
 import math
 import os
 import sys
+import tempfile
 import unittest
+from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from core.terrain.nav3d import Nav3DSearch
+from core.terrain.nav3d_occupancy import (OccupancySet, OccupancyTile,
+                                          save_tile, tile_filename)
 
 
 class FakeLiquid:
@@ -74,6 +78,68 @@ class TestNav3D(unittest.TestCase):
     def test_cell_size_bounds(self):
         with self.assertRaises(ValueError):
             Nav3DSearch(self.res, cell_size=9.0)
+
+    def test_occupancy_tile_roundtrip_and_lookup(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            origin = (0.0, 0.0, 0.0)
+            size = (5, 4, 3)
+            nx, ny, nz = size
+            bits = bytearray(nx * ny * nz)
+            # Mark one cell at lattice index (2, 1, 1).
+            bits[(1 * ny + 1) * nx + 2] = 1
+            header = {
+                "map_id": 123, "medium": "air", "cell": 2.0,
+                "clearance": 0.5, "margin": 0.25, "surface_slack": 0.5,
+                "wall_clearance": 1.0, "origin": list(origin), "size": list(size),
+            }
+            path = Path(tmp) / tile_filename(123, "air", 2.0, origin, size)
+            save_tile(path, header, bits)
+            tile = OccupancyTile.load(path)
+            self.assertIsNotNone(tile)
+            self.assertTrue(tile.lookup(4.0, 2.0, 2.0))
+            self.assertFalse(tile.lookup(0.0, 0.0, 0.0))
+            # Off-lattice points must stay unknown (fall back to VMAP).
+            self.assertIsNone(tile.lookup(4.5, 2.0, 2.0))
+            self.assertIsNone(tile.lookup(100.0, 0.0, 0.0))
+            occ = OccupancySet(123, "air", 2.0, 0.5, 0.25, 0.5, 1.0, tile_dir=Path(tmp))
+            self.assertTrue(occ.lookup(4.0, 2.0, 2.0))
+            self.assertIsNone(occ.lookup(4.5, 2.0, 2.0))
+
+    def test_search_matches_with_prebaked_tile(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            # Bake the exact validity of the synthetic open-air lattice box.
+            cell = 2.0
+            origin = (-2.0, -2.0, 0.0)
+            size = (20, 8, 8)
+            nx, ny, nz = size
+            plain = Nav3DSearch(self.res, cell_size=cell, tiles_dir="")
+            bits = bytearray(nx * ny * nz)
+            for iz in range(nz):
+                for iy in range(ny):
+                    for ix in range(nx):
+                        p = (origin[0] + ix * cell, origin[1] + iy * cell,
+                             origin[2] + iz * cell)
+                        if plain._air_valid(p):
+                            bits[(iz * ny + iy) * nx + ix] = 1
+            header = {
+                "map_id": 123, "medium": "air", "cell": cell,
+                "clearance": 0.5, "margin": 0.25, "surface_slack": 0.5,
+                "wall_clearance": 1.0, "origin": list(origin), "size": list(size),
+            }
+            save_tile(Path(tmp) / tile_filename(123, "air", cell, origin, size),
+                      header, bits)
+
+            class MappedResolver(FakeResolver):
+                map_id = 123
+
+            res = MappedResolver()
+            expect = Nav3DSearch(res, cell_size=cell, tiles_dir="").find_path(
+                (0.0, 0.0, 4.0), (30.0, 0.0, 4.0), "air")
+            got = Nav3DSearch(res, cell_size=cell, tiles_dir=Path(tmp)).find_path(
+                (0.0, 0.0, 4.0), (30.0, 0.0, 4.0), "air")
+            self.assertTrue(got.ok, got.error)
+            self.assertEqual(got.points, expect.points)
+            self.assertEqual(got.expanded, expect.expanded)
 
 
 if __name__ == "__main__":
