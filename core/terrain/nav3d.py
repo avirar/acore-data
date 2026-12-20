@@ -286,19 +286,33 @@ class Nav3DSearch:
         lo_y = min(start[1], goal[1]) - self.cell
         hi_y = max(start[1], goal[1]) + self.cell
         if medium == "air":
-            # Terrain-aware cruise ceiling (C++ equivalent): high enough to
-            # clear the tallest floor sampled along the direct line, so a
-            # 369yd peak is not searched for with a 40yd ceiling.
-            top = max(start[2], goal[2])
-            steps = max(1, int(math.ceil(_dist(start, goal) / 10.0)))
-            for i in range(steps + 1):
-                t = i / steps
-                g = self.ground_z(start[0] + (goal[0] - start[0]) * t,
-                                  start[1] + (goal[1] - start[1]) * t)
-                if g > VMAP_INVALID_HEIGHT_VALUE / 2:
-                    top = max(top, g + self.clearance + 2.0)
             lo_z = min(start[2], goal[2]) - self.cell
-            hi_z = min(top + self.cruise, max(top, start[2], goal[2]) + self.cruise * 4)
+            # If both endpoints are below the terrain surface (in a cave),
+            # the route stays underground: cap the ceiling just above the
+            # endpoints. Sampling mountain tops along the line would size
+            # the grid over the whole sky volume and the search would
+            # explore it instead of the shaft.
+            def _below_terrain(p):
+                try:
+                    return self.resolver.get_grid_height(p[0], p[1]) > p[2] + 2.5
+                except Exception:
+                    return False
+            if _below_terrain(start) and _below_terrain(goal):
+                hi_z = max(start[2], goal[2]) + self.cruise
+            else:
+                # Terrain-aware cruise ceiling (C++ equivalent): high
+                # enough to clear the tallest floor sampled along the
+                # direct line, so a 369yd peak is not searched for with
+                # a 40yd ceiling.
+                top = max(start[2], goal[2])
+                steps = max(1, int(math.ceil(_dist(start, goal) / 10.0)))
+                for i in range(steps + 1):
+                    t = i / steps
+                    g = self.ground_z(start[0] + (goal[0] - start[0]) * t,
+                                      start[1] + (goal[1] - start[1]) * t)
+                    if g > VMAP_INVALID_HEIGHT_VALUE / 2:
+                        top = max(top, g + self.clearance + 2.0)
+                hi_z = min(top + self.cruise, max(top, start[2], goal[2]) + self.cruise * 4)
         else:
             # Swim between surface points: search down to the deeper endpoint
             # minus a few cells; liquid validity rejects everything else.
@@ -354,7 +368,13 @@ class Nav3DSearch:
         came_from: dict = {}
         open_heap: List[Tuple[float, int, Tuple[int, int, int]]] = []
         counter = 0
-        heapq.heappush(open_heap, (self.weight * _dist(world_of(start_cell), goal), counter, start_cell))
+        def _heuristic(a, b):
+            # Must use the same vertical damping as the step cost, or the
+            # heuristic overestimates and the search thrashes greedily.
+            if medium == "air":
+                return math.hypot(a[0] - b[0], a[1] - b[1]) + 0.25 * abs(a[2] - b[2])
+            return _dist(a, b)
+        heapq.heappush(open_heap, (self.weight * _heuristic(world_of(start_cell), goal), counter, start_cell))
         closed = set()
         while open_heap:
             _, _, current = heapq.heappop(open_heap)
@@ -432,7 +452,7 @@ class Nav3DSearch:
                             g_score[nxt] = tentative
                             came_from[nxt] = current
                             counter += 1
-                            heapq.heappush(open_heap, (tentative + self.weight * _dist(wp, goal), counter, nxt))
+                            heapq.heappush(open_heap, (tentative + self.weight * _heuristic(wp, goal), counter, nxt))
         result.error = "no path found"
         return result
 
