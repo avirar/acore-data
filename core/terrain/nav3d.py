@@ -681,6 +681,8 @@ class Nav3DSearch:
     def _repair_final_path(self, path: List[Point], medium: str):
         """Audit emitted legs at 1 yd; lift air floor-clearance misses."""
         current = list(path)
+        if not current or not self._final_valid(current[0], medium, exact=True):
+            return path, False
         for _ in range(4):
             out: List[Point] = [current[0]]
             bad = False
