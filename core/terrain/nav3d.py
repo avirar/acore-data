@@ -82,7 +82,12 @@ class Nav3DSearch:
         self._floor_cache: dict = {}
         self._ground_cache: dict = {}
         self._probe_cache: dict = {}
+        self._swim_probe_cache: dict = {}
         self._height_cache: dict = {}
+        self._ignore_m2 = False
+        # XY detour padding around the endpoints' bounding box; grows on
+        # retry when an obstacle spans the narrow straight corridor.
+        self._pad = 0.0
 
     def _height(self, x: float, y: float, z: float, search: float = 400.0) -> float:
         key = (round(x * 2) / 2, round(y * 2) / 2, round(z * 2) / 2, search)
@@ -135,12 +140,23 @@ class Nav3DSearch:
     def _sink_swim(self, p: Point) -> Optional[Point]:
         liq = self.liquid(p[0], p[1], p[2])
         if liq is not None and (liq.status & LIQUID_SWIMMING):
+            # Endpoint picked on the floor: lift to the same minimum
+            # clearance the search enforces, staying under the surface.
+            floor = self.floor_z(p[0], p[1], p[2])
+            if floor > VMAP_INVALID_HEIGHT_VALUE / 2 and p[2] - floor < self.margin:
+                z = min(floor + self.margin + 0.5, liq.level - 0.1)
+                if z > p[2]:
+                    return (p[0], p[1], z)
             return p
         # Endpoint picked on the surface / shore: drop just under the level.
         for probe_z in (p[2] - 1.0, p[2] - 3.0, p[2] - 6.0):
             liq = self.liquid(p[0], p[1], probe_z)
             if liq is not None and liq.level > VMAP_INVALID_HEIGHT_VALUE / 2:
-                return (p[0], p[1], min(probe_z, liq.level - 1.0))
+                floor = self.floor_z(p[0], p[1], min(probe_z, liq.level - 1.0))
+                z = min(probe_z, liq.level - 1.0)
+                if floor > VMAP_INVALID_HEIGHT_VALUE / 2 and z - floor < self.margin:
+                    z = min(floor + self.margin + 0.5, liq.level - 0.1)
+                return (p[0], p[1], z)
         return None
 
     def liquid(self, x: float, y: float, z: float):
@@ -220,15 +236,48 @@ class Nav3DSearch:
         return wall_ok and enclosed
 
     def _swim_valid(self, p: Point) -> bool:
-        liq = self.liquid(p[0], p[1], p[2])
-        if liq is None or not (liq.status & LIQUID_SWIMMING):
+        key = (round(p[0] * 2) / 2, round(p[1] * 2) / 2, round(p[2] * 2) / 2)
+        probe = self._swim_probe_cache.get(key)
+        if probe is None:
+            liq = self.liquid(p[0], p[1], p[2])
+            if liq is None or not (liq.status & LIQUID_SWIMMING) \
+                    or liq.level <= VMAP_INVALID_HEIGHT_VALUE / 2:
+                probe = (False, 0.0, VMAP_INVALID_HEIGHT_VALUE, True, True)
+            else:
+                floor = self.floor_z(p[0], p[1], p[2])
+                # Same horizontal body clearance as air: underwater tunnel
+                # walls are invisible to the liquid/floor probes.
+                wall_ok = True
+                hit_fn = getattr(self.resolver, "get_object_hit_pos", None)
+                if hit_fn is not None:
+                    wc = min(self.wall_clearance, 0.5)
+                    for dx, dy in ((1.0, 0.0), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0)):
+                        try:
+                            if hit_fn(p[0], p[1], p[2], p[0] + dx * wc, p[1] + dy * wc, p[2],
+                                      ignore_m2=True)[0]:
+                                wall_ok = False
+                                break
+                        except Exception:
+                            pass
+                # Enclosure: a submerged point below the terrain surface
+                # must be under a roof within 300yd (a flooded cave), or it
+                # is inside solid rock above a lower pocket of water.
+                enclosed = True
+                try:
+                    gh = self.resolver.get_grid_height(p[0], p[1])
+                except Exception:
+                    gh = VMAP_INVALID_HEIGHT_VALUE
+                if gh > VMAP_INVALID_HEIGHT_VALUE / 2 and p[2] < gh - 2.5:
+                    ceiling = self._ceiling_z(p[0], p[1], p[2])
+                    enclosed = ceiling <= p[2] + 300.0
+                probe = (True, liq.level, floor, wall_ok, enclosed)
+            self._swim_probe_cache[key] = probe
+        in_water, level, floor, wall_ok, enclosed = probe
+        if not in_water or not wall_ok or not enclosed:
             return False
-        if liq.level <= VMAP_INVALID_HEIGHT_VALUE / 2:
-            return False
-        if p[2] > liq.level + self.surface_slack:
-            return False
-        floor = self.floor_z(p[0], p[1], p[2])
         if floor <= VMAP_INVALID_HEIGHT_VALUE / 2:
+            return False
+        if p[2] > level + self.surface_slack:
             return False
         return p[2] - floor >= self.margin
 
@@ -252,7 +301,12 @@ class Nav3DSearch:
         hit_fn = getattr(self.resolver, "get_object_hit_pos", None)
         if hit_fn is not None:
             try:
-                if hit_fn(a[0], a[1], a[2], b[0], b[1], b[2])[0]:
+                # Swim ignores M2 doodads (reeds, lily pads) that sit in
+                # open water and would block every surface cell.
+                if self._ignore_m2:
+                    if hit_fn(a[0], a[1], a[2], b[0], b[1], b[2], ignore_m2=True)[0]:
+                        return False
+                elif hit_fn(a[0], a[1], a[2], b[0], b[1], b[2])[0]:
                     return False
             except Exception:
                 pass
@@ -272,6 +326,7 @@ class Nav3DSearch:
         if medium not in ("air", "swim"):
             return Nav3DResult(error=f"unknown medium {medium!r}")
         valid = self._air_valid if medium == "air" else self._swim_valid
+        self._ignore_m2 = (medium == "swim")
         result = Nav3DResult(cell_size=self.cell)
         start = tuple(float(v) for v in start)
         goal = tuple(float(v) for v in goal)
@@ -291,15 +346,29 @@ class Nav3DSearch:
             result.ok, result.points, result.direct = True, [start, goal], True
             result.distance = _dist(start, goal)
             return result
-        return self._search(start, goal, medium, valid, result)
+        for pad in (0.0, 15.0, 40.0):
+            self._pad = pad
+            if pad > 0.0:
+                # Skip a retry whose padded grid would be huge (a barrier
+                # spanning the map is not going to be detoured at 40yd).
+                origin, corner = self._grid_origin(start, goal, medium)
+                dims = [math.ceil((corner[i] - origin[i]) / self.cell) + 1 for i in range(3)]
+                if dims[0] * dims[1] * dims[2] > 150_000:
+                    continue
+            result = Nav3DResult(cell_size=self.cell)
+            self._search(start, goal, medium, valid, result)
+            if result.ok:
+                return result
+        return result
 
     # -- grid search ---------------------------------------------------------------
 
     def _grid_origin(self, start: Point, goal: Point, medium: str):
-        lo_x = min(start[0], goal[0]) - self.cell
-        hi_x = max(start[0], goal[0]) + self.cell
-        lo_y = min(start[1], goal[1]) - self.cell
-        hi_y = max(start[1], goal[1]) + self.cell
+        pad = max(self.cell, self._pad)
+        lo_x = min(start[0], goal[0]) - pad
+        hi_x = max(start[0], goal[0]) + pad
+        lo_y = min(start[1], goal[1]) - pad
+        hi_y = max(start[1], goal[1]) + pad
         if medium == "air":
             lo_z = min(start[2], goal[2]) - self.cell
             # If both endpoints are below the terrain surface (in a cave),

@@ -312,7 +312,8 @@ class StaticMapTree:
             return math.inf
         return origin[2] - dist
 
-    def get_object_hit_pos(self, p1: Vec3, p2: Vec3, modify_dist: float):
+    def get_object_hit_pos(self, p1: Vec3, p2: Vec3, modify_dist: float,
+                           ignore_flags: int = IGNORE_NOTHING):
         """Port of StaticMapTree::GetObjectHitPos (internal coords)."""
         max_dist = v_length(v_sub(p2, p1))
         if max_dist >= FLT_MAX or not math.isfinite(max_dist):
@@ -321,7 +322,7 @@ class StaticMapTree:
             return False, p2
         direction = v_mul(v_sub(p2, p1), 1.0 / max_dist)
         hit, dist = self._get_intersection_time(
-            p1, direction, max_dist, False, IGNORE_NOTHING
+            p1, direction, max_dist, False, ignore_flags
         )
         if not hit:
             return False, p2

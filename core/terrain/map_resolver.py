@@ -662,7 +662,7 @@ class MapResolver:
 
     def get_object_hit_pos(self, x1: float, y1: float, z1: float,
                            x2: float, y2: float, z2: float,
-                           modify_dist: float = 0.0):
+                           modify_dist: float = 0.0, ignore_m2: bool = False):
         """StaticVMapCollisionData::GetObjectHitPos (no dynamic objects).
 
         Returns (hit, x, y, z); on a miss the end position is returned.
@@ -674,7 +674,8 @@ class MapResolver:
         tree.ensure_tiles_for_point(x2, y2)
         p1 = to_internal(x1, y1, z1)
         p2 = to_internal(x2, y2, z2)
-        hit, result = tree.get_object_hit_pos(p1, p2, modify_dist)
+        hit, result = tree.get_object_hit_pos(
+            p1, p2, modify_dist, IGNORE_M2 if ignore_m2 else IGNORE_NOTHING)
         world = to_world(result[0], result[1], result[2])
         return hit, world[0], world[1], world[2]
 
