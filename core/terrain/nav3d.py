@@ -1,0 +1,327 @@
+"""Volumetric 3D A* for air (free flight) and swim paths.
+
+Offline counterpart of the C++ Nav3DManager air search in mod-playerbots
+(``feat/nav3d-tiles``): a 26-way grid A* over a bounding box, every node
+and edge validated against the map collision mesh through ``MapResolver``
+(VMAP-aware floor, ADT liquid). Constants mirror the C++ search:
+cell 0.5-4.0 yd, final floor clearance 0.5 yd, navigability margin 0.25 yd.
+
+Air: a cell is navigable when it is at least ``clearance`` above the
+floor below it. Swim: a cell is navigable when it is inside liquid
+(IN_WATER / UNDER_WATER), at most ``surface_slack`` above the liquid
+level, and at least ``clearance`` above the floor.
+
+A straight segment is always tried first, so easy flights/swims cost one
+sampled validation pass and no search. Long paths are shortcut greedily
+afterwards. This module is deliberately dependency-free apart from the
+resolver duck type (``get_height`` / ``get_liquid_data``), so unit tests
+can drive it with a synthetic heightfield.
+"""
+
+from __future__ import annotations
+
+import heapq
+import math
+from dataclasses import dataclass, field
+from typing import Callable, List, Optional, Tuple
+
+Point = Tuple[float, float, float]
+
+VMAP_INVALID_HEIGHT_VALUE = -200000.0
+DEFAULT_COLLISION_HEIGHT = 2.03128
+
+# LiquidData status bits (GridTerrainData.h), as in map_resolver.py.
+LIQUID_MAP_IN_WATER = 0x04
+LIQUID_MAP_UNDER_WATER = 0x08
+LIQUID_SWIMMING = LIQUID_MAP_IN_WATER | LIQUID_MAP_UNDER_WATER
+
+
+@dataclass
+class Nav3DResult:
+    ok: bool = False
+    points: List[Point] = field(default_factory=list)
+    expanded: int = 0
+    distance: float = 0.0
+    cell_size: float = 0.0
+    direct: bool = False
+    error: str = ""
+
+
+def _dist(a: Point, b: Point) -> float:
+    return math.sqrt((a[0] - b[0]) ** 2 + (a[1] - b[1]) ** 2 + (a[2] - b[2]) ** 2)
+
+
+class Nav3DSearch:
+    """Grid A* over (x, y, z) for one medium, bound to one MapResolver."""
+
+    def __init__(self, resolver, cell_size: float = 2.0, clearance: float = 0.5,
+                 margin: float = 0.25, max_expansions: int = 200_000,
+                 cruise: float = 40.0, surface_slack: float = 0.5):
+        if not 0.5 <= cell_size <= 4.0:
+            raise ValueError("cell_size must be in [0.5, 4.0] (C++ kMin/kMaxCellSize)")
+        self.resolver = resolver
+        self.cell = float(cell_size)
+        self.clearance = float(clearance)
+        self.margin = float(margin)
+        self.max_expansions = int(max_expansions)
+        self.cruise = float(cruise)
+        self.surface_slack = float(surface_slack)
+        self._floor_cache: dict = {}
+        self._ground_cache: dict = {}
+
+    # -- terrain queries (cached) -------------------------------------------------
+
+    def floor_z(self, x: float, y: float, z: float) -> float:
+        # Deep search: a cruise-altitude node can be hundreds of yards above
+        # the floor below it; a 50yd window would reject every canyon crossing.
+        key = (round(x, 2), round(y, 2), round(z, 2))
+        if key not in self._floor_cache:
+            try:
+                self._floor_cache[key] = self.resolver.get_height(x, y, z, True, 400.0)
+            except Exception:
+                self._floor_cache[key] = VMAP_INVALID_HEIGHT_VALUE
+        return self._floor_cache[key]
+
+    def ground_z(self, x: float, y: float) -> float:
+        """Raw terrain/floor height at (x, y), independent of any node z."""
+        key = (round(x, 2), round(y, 2))
+        if key not in self._ground_cache:
+            try:
+                self._ground_cache[key] = self.resolver.get_height(x, y, 2000.0, True, 4000.0)
+            except Exception:
+                self._ground_cache[key] = VMAP_INVALID_HEIGHT_VALUE
+        return self._ground_cache[key]
+
+    def _lift_air(self, p: Point) -> Point:
+        ground = self.ground_z(p[0], p[1])
+        if ground > VMAP_INVALID_HEIGHT_VALUE / 2 and p[2] < ground + self.clearance + 1.0:
+            return (p[0], p[1], ground + self.clearance + 1.0)
+        return p
+
+    def _sink_swim(self, p: Point) -> Optional[Point]:
+        liq = self.liquid(p[0], p[1], p[2])
+        if liq is not None and (liq.status & LIQUID_SWIMMING):
+            return p
+        # Endpoint picked on the surface / shore: drop just under the level.
+        for probe_z in (p[2] - 1.0, p[2] - 3.0, p[2] - 6.0):
+            liq = self.liquid(p[0], p[1], probe_z)
+            if liq is not None and liq.level > VMAP_INVALID_HEIGHT_VALUE / 2:
+                return (p[0], p[1], min(probe_z, liq.level - 1.0))
+        return None
+
+    def liquid(self, x: float, y: float, z: float):
+        try:
+            return self.resolver.get_liquid_data(x, y, z, DEFAULT_COLLISION_HEIGHT)
+        except Exception:
+            return None
+
+    # -- validity -----------------------------------------------------------------
+
+    def _air_valid(self, p: Point) -> bool:
+        # Inside the terrain column (below the raw surface) is never air,
+        # however clear it is of some lower floor.
+        ground = self.ground_z(p[0], p[1])
+        if ground > VMAP_INVALID_HEIGHT_VALUE / 2 and p[2] < ground + self.margin:
+            return False
+        floor = self.floor_z(p[0], p[1], p[2])
+        if floor <= VMAP_INVALID_HEIGHT_VALUE / 2:
+            return False
+        return p[2] - floor >= self.margin
+
+    def _swim_valid(self, p: Point) -> bool:
+        liq = self.liquid(p[0], p[1], p[2])
+        if liq is None or not (liq.status & LIQUID_SWIMMING):
+            return False
+        if liq.level <= VMAP_INVALID_HEIGHT_VALUE / 2:
+            return False
+        if p[2] > liq.level + self.surface_slack:
+            return False
+        floor = self.floor_z(p[0], p[1], p[2])
+        if floor <= VMAP_INVALID_HEIGHT_VALUE / 2:
+            return False
+        return p[2] - floor >= self.margin
+
+    def _segment_valid(self, a: Point, b: Point, valid: Callable[[Point], bool]) -> bool:
+        length = _dist(a, b)
+        steps = max(1, int(math.ceil(length / (self.cell * 0.5))))
+        for i in range(1, steps + 1):
+            t = i / steps
+            if not valid((a[0] + (b[0] - a[0]) * t,
+                          a[1] + (b[1] - a[1]) * t,
+                          a[2] + (b[2] - a[2]) * t)):
+                return False
+        return True
+
+    def _final_valid(self, p: Point, medium: str) -> bool:
+        """Strict clearance used for the emitted path (C++ PathFloorSafe)."""
+        if medium == "air":
+            floor = self.floor_z(p[0], p[1], p[2])
+            return floor > VMAP_INVALID_HEIGHT_VALUE / 2 and p[2] - floor >= self.clearance
+        return self._swim_valid(p)
+
+    # -- public entry points -------------------------------------------------------
+
+    def find_path(self, start: Point, goal: Point, medium: str = "air") -> Nav3DResult:
+        if medium not in ("air", "swim"):
+            return Nav3DResult(error=f"unknown medium {medium!r}")
+        valid = self._air_valid if medium == "air" else self._swim_valid
+        result = Nav3DResult(cell_size=self.cell)
+        start = tuple(float(v) for v in start)
+        goal = tuple(float(v) for v in goal)
+        if medium == "air":
+            start, goal = self._lift_air(start), self._lift_air(goal)
+        else:
+            sunk_start, sunk_goal = self._sink_swim(start), self._sink_swim(goal)
+            if sunk_start is None or sunk_goal is None:
+                result.error = "swim endpoint is not in liquid"
+                return result
+            start, goal = sunk_start, sunk_goal
+        if _dist(start, goal) < 1e-6:
+            result.ok, result.points = True, [start]
+            return result
+        # Straight line first: most open-air and open-water pairs take it.
+        if valid(start) and valid(goal) and self._segment_valid(start, goal, valid):
+            result.ok, result.points, result.direct = True, [start, goal], True
+            result.distance = _dist(start, goal)
+            return result
+        return self._search(start, goal, medium, valid, result)
+
+    # -- grid search ---------------------------------------------------------------
+
+    def _grid_origin(self, start: Point, goal: Point, medium: str):
+        lo_x = min(start[0], goal[0]) - self.cell
+        hi_x = max(start[0], goal[0]) + self.cell
+        lo_y = min(start[1], goal[1]) - self.cell
+        hi_y = max(start[1], goal[1]) + self.cell
+        if medium == "air":
+            # Terrain-aware cruise ceiling (C++ equivalent): high enough to
+            # clear the tallest floor sampled along the direct line, so a
+            # 369yd peak is not searched for with a 40yd ceiling.
+            top = max(start[2], goal[2])
+            steps = max(1, int(math.ceil(_dist(start, goal) / 10.0)))
+            for i in range(steps + 1):
+                t = i / steps
+                g = self.ground_z(start[0] + (goal[0] - start[0]) * t,
+                                  start[1] + (goal[1] - start[1]) * t)
+                if g > VMAP_INVALID_HEIGHT_VALUE / 2:
+                    top = max(top, g + self.clearance + 2.0)
+            lo_z = min(start[2], goal[2]) - self.cell
+            hi_z = min(top + self.cruise, max(top, start[2], goal[2]) + self.cruise * 4)
+        else:
+            # Swim between surface points: search down to the deeper endpoint
+            # minus a few cells; liquid validity rejects everything else.
+            lo_z = min(start[2], goal[2]) - max(10.0, self.cruise * 0.25)
+            hi_z = max(start[2], goal[2]) + self.cell
+        return (lo_x, lo_y, lo_z), (hi_x, hi_y, hi_z)
+
+    def _snap(self, p: Point, origin: Tuple[float, float, float],
+              valid: Callable[[Point], bool]) -> Optional[Tuple[int, int, int]]:
+        """Nearest valid grid cell to p, scanning outward up to 3 cells."""
+        base = tuple(int(round((p[i] - origin[i]) / self.cell)) for i in range(3))
+        for radius in range(4):
+            for dx in range(-radius, radius + 1):
+                for dy in range(-radius, radius + 1):
+                    for dz in range(-radius, radius + 1):
+                        if max(abs(dx), abs(dy), abs(dz)) != radius:
+                            continue
+                        cell = (base[0] + dx, base[1] + dy, base[2] + dz)
+                        world = (origin[0] + cell[0] * self.cell,
+                                 origin[1] + cell[1] * self.cell,
+                                 origin[2] + cell[2] * self.cell)
+                        if valid(world):
+                            return cell
+        return None
+
+    def _search(self, start: Point, goal: Point, medium: str,
+                valid: Callable[[Point], bool], result: Nav3DResult) -> Nav3DResult:
+        origin, corner = self._grid_origin(start, goal, medium)
+        dims = tuple(max(1, int(math.ceil((corner[i] - origin[i]) / self.cell)) + 1)
+                     for i in range(3))
+        if max(dims) > 4096:
+            result.error = f"grid too large: {dims}"
+            return result
+        start_cell = self._snap(start, origin, valid)
+        goal_cell = self._snap(goal, origin, valid)
+        if start_cell is None or goal_cell is None:
+            result.error = "start or goal has no valid cell nearby"
+            return result
+        if start_cell == goal_cell:
+            result.ok, result.points = True, [start, goal]
+            result.distance = _dist(start, goal)
+            return result
+
+        def world_of(cell) -> Point:
+            return (origin[0] + cell[0] * self.cell,
+                    origin[1] + cell[1] * self.cell,
+                    origin[2] + cell[2] * self.cell)
+
+        def in_bounds(cell) -> bool:
+            return 0 <= cell[0] < dims[0] and 0 <= cell[1] < dims[1] and 0 <= cell[2] < dims[2]
+
+        g_score: dict = {start_cell: 0.0}
+        came_from: dict = {}
+        open_heap: List[Tuple[float, int, Tuple[int, int, int]]] = []
+        counter = 0
+        heapq.heappush(open_heap, (_dist(world_of(start_cell), goal), counter, start_cell))
+        closed = set()
+        while open_heap:
+            _, _, current = heapq.heappop(open_heap)
+            if current in closed:
+                continue
+            closed.add(current)
+            result.expanded += 1
+            if result.expanded > self.max_expansions:
+                result.error = f"expansion budget {self.max_expansions} exceeded"
+                return result
+            if current == goal_cell:
+                cells = [current]
+                while cells[-1] in came_from:
+                    cells.append(came_from[cells[-1]])
+                cells.reverse()
+                raw = [world_of(c) for c in cells]
+                raw[0], raw[-1] = start, goal
+                smoothed = self._shortcut(raw, valid)
+                if not all(self._final_valid(p, medium) for p in smoothed[1:-1]):
+                    # A shortcut slipped a strict-clearance sample; keep the raw
+                    # grid path, whose cells all passed the margin check.
+                    smoothed = raw
+                result.ok, result.points = True, smoothed
+                result.distance = sum(_dist(smoothed[i - 1], smoothed[i])
+                                      for i in range(1, len(smoothed)))
+                return result
+            for dx in (-1, 0, 1):
+                for dy in (-1, 0, 1):
+                    for dz in (-1, 0, 1):
+                        if dx == dy == dz == 0:
+                            continue
+                        nxt = (current[0] + dx, current[1] + dy, current[2] + dz)
+                        if not in_bounds(nxt) or nxt in closed:
+                            continue
+                        wp = world_of(nxt)
+                        if not valid(wp):
+                            continue
+                        if not self._segment_valid(world_of(current), wp, valid):
+                            continue
+                        tentative = g_score[current] + _dist(world_of(current), wp)
+                        if tentative < g_score.get(nxt, math.inf):
+                            g_score[nxt] = tentative
+                            came_from[nxt] = current
+                            counter += 1
+                            heapq.heappush(open_heap, (tentative + _dist(wp, goal), counter, nxt))
+        result.error = "no path found"
+        return result
+
+    def _shortcut(self, path: List[Point],
+                  valid: Callable[[Point], bool]) -> List[Point]:
+        """Greedy farthest-reachable shortcut over sampled segments."""
+        if len(path) <= 2:
+            return path
+        out = [path[0]]
+        i = 0
+        while i < len(path) - 1:
+            j = len(path) - 1
+            while j > i + 1 and not self._segment_valid(path[i], path[j], valid):
+                j -= 1
+            out.append(path[j])
+            i = j
+        return out
