@@ -73,7 +73,7 @@ class TestNav3D(unittest.TestCase):
 
     def test_cell_size_bounds(self):
         with self.assertRaises(ValueError):
-            Nav3DSearch(self.res, cell_size=5.0)
+            Nav3DSearch(self.res, cell_size=9.0)
 
 
 if __name__ == "__main__":

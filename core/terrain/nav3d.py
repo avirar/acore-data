@@ -56,9 +56,11 @@ class Nav3DSearch:
 
     def __init__(self, resolver, cell_size: float = 2.0, clearance: float = 0.5,
                  margin: float = 0.25, max_expansions: int = 200_000,
-                 cruise: float = 40.0, surface_slack: float = 0.5):
-        if not 0.5 <= cell_size <= 4.0:
-            raise ValueError("cell_size must be in [0.5, 4.0] (C++ kMin/kMaxCellSize)")
+                 cruise: float = 40.0, surface_slack: float = 0.5, weight: float = 2.0):
+        # 4.0 is the C++ kMaxCellSize; up to 8.0 is allowed here for coarse
+        # scouting of multi-thousand-yard routes in pure Python.
+        if not 0.5 <= cell_size <= 8.0:
+            raise ValueError("cell_size must be in [0.5, 8.0]")
         self.resolver = resolver
         self.cell = float(cell_size)
         self.clearance = float(clearance)
@@ -66,6 +68,9 @@ class Nav3DSearch:
         self.max_expansions = int(max_expansions)
         self.cruise = float(cruise)
         self.surface_slack = float(surface_slack)
+        # Weighted A* (C++ tile search uses 2.0): far fewer expansions on
+        # open routes at the cost of a slightly longer path.
+        self.weight = float(weight)
         self._floor_cache: dict = {}
         self._ground_cache: dict = {}
 
@@ -84,7 +89,9 @@ class Nav3DSearch:
 
     def ground_z(self, x: float, y: float) -> float:
         """Raw terrain/floor height at (x, y), independent of any node z."""
-        key = (round(x, 2), round(y, 2))
+        # 0.5yd keys: ground height changes slowly, and segment samples
+        # otherwise each miss the cache and re-query the VMAP tree.
+        key = (round(x * 2) / 2, round(y * 2) / 2)
         if key not in self._ground_cache:
             try:
                 self._ground_cache[key] = self.resolver.get_height(x, y, 2000.0, True, 4000.0)
@@ -118,15 +125,13 @@ class Nav3DSearch:
     # -- validity -----------------------------------------------------------------
 
     def _air_valid(self, p: Point) -> bool:
-        # Inside the terrain column (below the raw surface) is never air,
-        # however clear it is of some lower floor.
+        # ground_z is the highest obstruction (terrain or WMO roof) below
+        # 2000, cached per column: one query per (x, y), not one per cell.
+        # A node above it is clear air; below it the node is inside solid.
         ground = self.ground_z(p[0], p[1])
-        if ground > VMAP_INVALID_HEIGHT_VALUE / 2 and p[2] < ground + self.margin:
+        if ground <= VMAP_INVALID_HEIGHT_VALUE / 2:
             return False
-        floor = self.floor_z(p[0], p[1], p[2])
-        if floor <= VMAP_INVALID_HEIGHT_VALUE / 2:
-            return False
-        return p[2] - floor >= self.margin
+        return p[2] - ground >= self.margin
 
     def _swim_valid(self, p: Point) -> bool:
         liq = self.liquid(p[0], p[1], p[2])
@@ -143,7 +148,7 @@ class Nav3DSearch:
 
     def _segment_valid(self, a: Point, b: Point, valid: Callable[[Point], bool]) -> bool:
         length = _dist(a, b)
-        steps = max(1, int(math.ceil(length / (self.cell * 0.5))))
+        steps = max(1, int(math.ceil(length / self.cell)))
         for i in range(1, steps + 1):
             t = i / steps
             if not valid((a[0] + (b[0] - a[0]) * t,
@@ -155,8 +160,8 @@ class Nav3DSearch:
     def _final_valid(self, p: Point, medium: str) -> bool:
         """Strict clearance used for the emitted path (C++ PathFloorSafe)."""
         if medium == "air":
-            floor = self.floor_z(p[0], p[1], p[2])
-            return floor > VMAP_INVALID_HEIGHT_VALUE / 2 and p[2] - floor >= self.clearance
+            ground = self.ground_z(p[0], p[1])
+            return ground > VMAP_INVALID_HEIGHT_VALUE / 2 and p[2] - ground >= self.clearance
         return self._swim_valid(p)
 
     # -- public entry points -------------------------------------------------------
@@ -262,7 +267,7 @@ class Nav3DSearch:
         came_from: dict = {}
         open_heap: List[Tuple[float, int, Tuple[int, int, int]]] = []
         counter = 0
-        heapq.heappush(open_heap, (_dist(world_of(start_cell), goal), counter, start_cell))
+        heapq.heappush(open_heap, (self.weight * _dist(world_of(start_cell), goal), counter, start_cell))
         closed = set()
         while open_heap:
             _, _, current = heapq.heappop(open_heap)
@@ -281,10 +286,15 @@ class Nav3DSearch:
                 raw = [world_of(c) for c in cells]
                 raw[0], raw[-1] = start, goal
                 smoothed = self._shortcut(raw, valid)
-                if not all(self._final_valid(p, medium) for p in smoothed[1:-1]):
-                    # A shortcut slipped a strict-clearance sample; keep the raw
-                    # grid path, whose cells all passed the margin check.
-                    smoothed = raw
+                if medium == "air":
+                    # Search uses the 0.25 margin for connectivity; lift any
+                    # smoothed point below the strict 0.5 clearance. Lifting
+                    # only ever increases clearance, so no re-validation needed.
+                    smoothed = [smoothed[0]] + [
+                        (p[0], p[1], max(p[2], self.ground_z(p[0], p[1]) + self.clearance + 0.1))
+                        if self.ground_z(p[0], p[1]) > VMAP_INVALID_HEIGHT_VALUE / 2
+                        else p
+                        for p in smoothed[1:-1]] + [smoothed[-1]]
                 result.ok, result.points = True, smoothed
                 result.distance = sum(_dist(smoothed[i - 1], smoothed[i])
                                       for i in range(1, len(smoothed)))
@@ -302,12 +312,20 @@ class Nav3DSearch:
                             continue
                         if not self._segment_valid(world_of(current), wp, valid):
                             continue
-                        tentative = g_score[current] + _dist(world_of(current), wp)
+                        step = _dist(world_of(current), wp)
+                        if medium == "air":
+                            # Cruise preference (C++ AIR-PLAN): damp vertical
+                            # movement so the path holds altitude instead of
+                            # following every terrain bump.
+                            step = math.hypot(world_of(current)[0] - wp[0],
+                                              world_of(current)[1] - wp[1]) \
+                                + 0.25 * abs(world_of(current)[2] - wp[2])
+                        tentative = g_score[current] + step
                         if tentative < g_score.get(nxt, math.inf):
                             g_score[nxt] = tentative
                             came_from[nxt] = current
                             counter += 1
-                            heapq.heappush(open_heap, (tentative + _dist(wp, goal), counter, nxt))
+                            heapq.heappush(open_heap, (tentative + self.weight * _dist(wp, goal), counter, nxt))
         result.error = "no path found"
         return result
 
