@@ -23,7 +23,9 @@ import argparse
 import csv
 import json
 import math
+import os
 import sys
+from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -62,8 +64,9 @@ def candidate_pairs(nodes: list[dict], k: int) -> list[tuple[dict, dict]]:
 
 
 def bake_pair(resolver: MapResolver, a: dict, b: dict, medium: str,
-              cell_size: float, clearance: float) -> dict:
-    search = Nav3DSearch(resolver, cell_size=cell_size, clearance=clearance)
+              cell_size: float, clearance: float, max_expansions: int = 200_000) -> dict:
+    search = Nav3DSearch(resolver, cell_size=cell_size, clearance=clearance,
+                         max_expansions=max_expansions)
     result = search.find_path((a["x"], a["y"], a["z"]), (b["x"], b["y"], b["z"]), medium)
     return {
         "from": a["id"], "to": b["id"], "map": a["map_id"], "medium": medium,
@@ -71,6 +74,19 @@ def bake_pair(resolver: MapResolver, a: dict, b: dict, medium: str,
         "distance": round(result.distance, 2), "expanded": result.expanded,
         "error": result.error,
     }
+
+
+_PROC_RESOLVERS: dict[int, MapResolver] = {}
+
+
+def _bake_task(task: tuple) -> dict:
+    a, b, medium, cell_size, clearance, max_expansions = task
+    map_id = a["map_id"]
+    resolver = _PROC_RESOLVERS.get(map_id)
+    if resolver is None:
+        resolver = MapResolver(map_id)
+        _PROC_RESOLVERS[map_id] = resolver
+    return bake_pair(resolver, a, b, medium, cell_size, clearance, max_expansions)
 
 
 def _sql_str(s: str) -> str:
@@ -89,13 +105,13 @@ def write_sql(records: list[dict], path: Path, date: str) -> None:
         "`type` tinyint(3) NOT NULL, `distance` float NOT NULL DEFAULT 0,",
         "`swim_distance` float NOT NULL DEFAULT 0, `extra_cost` float NOT NULL DEFAULT 0,",
         "`calculated` tinyint(1) NOT NULL DEFAULT 0,",
-        "PRIMARY KEY (`node_id`,`to_node_id`,`type`)) ENGINE=MyISAM DEFAULT CHARSET=utf8 ROW_FORMAT=FIXED;",
+        "PRIMARY KEY (`node_id`,`to_node_id`,`type`)) ENGINE=InnoDB DEFAULT CHARSET=utf8;",
         "",
         "CREATE TABLE IF NOT EXISTS `playerbots_travelnode_path3d` (",
         "`node_id` mediumint(8) NOT NULL, `to_node_id` mediumint(8) NOT NULL,",
         "`type` tinyint(3) NOT NULL, `nr` mediumint(8) NOT NULL, `map_id` mediumint(8) NOT NULL,",
         "`x` float NOT NULL, `y` float NOT NULL, `z` float NOT NULL,",
-        "PRIMARY KEY (`node_id`,`to_node_id`,`type`,`nr`)) ENGINE=MyISAM DEFAULT CHARSET=utf8 ROW_FORMAT=FIXED;",
+        "PRIMARY KEY (`node_id`,`to_node_id`,`type`,`nr`)) ENGINE=InnoDB DEFAULT CHARSET=utf8;",
         "",
     ]
     for rec in records:
@@ -105,11 +121,19 @@ def write_sql(records: list[dict], path: Path, date: str) -> None:
         for a, b in ((rec["from"], rec["to"]), (rec["to"], rec["from"])):
             pts = rec["points"] if (a, b) == (rec["from"], rec["to"]) else rec["points"][::-1]
             lines.append(
-                f"INSERT INTO `playerbots_travelnode_link3d` VALUES "
+                f"DELETE FROM `playerbots_travelnode_link3d` WHERE `node_id`={a} "
+                f"AND `to_node_id`={b} AND `type`={t};")
+            lines.append(
+                f"DELETE FROM `playerbots_travelnode_path3d` WHERE `node_id`={a} "
+                f"AND `to_node_id`={b} AND `type`={t};")
+            lines.append(
+                f"INSERT INTO `playerbots_travelnode_link3d` "
+                f"(`node_id`,`to_node_id`,`type`,`distance`,`swim_distance`,`extra_cost`,`calculated`) VALUES "
                 f"({a},{b},{t},{rec['distance']},0,0,1);")
             for nr, (x, y, z) in enumerate(pts):
                 lines.append(
-                    f"INSERT INTO `playerbots_travelnode_path3d` VALUES "
+                    f"INSERT INTO `playerbots_travelnode_path3d` "
+                    f"(`node_id`,`to_node_id`,`type`,`nr`,`map_id`,`x`,`y`,`z`) VALUES "
                     f"({a},{b},{t},{nr},{rec['map']},{x:.2f},{y:.2f},{z:.2f});")
     path.write_text("\n".join(lines) + "\n")
 
@@ -125,6 +149,13 @@ def main() -> int:
     ap.add_argument("--clearance", type=float, default=0.5)
     ap.add_argument("--out-dir", default="data/3d_travel_baker")
     ap.add_argument("--date", default="2026_12_20")
+    ap.add_argument("--workers", type=int,
+                    default=min(4, os.cpu_count() or 1),
+                    help="parallel pair workers")
+    ap.add_argument("--max-expansions", type=int, default=200_000,
+                    help="per-pair A* expansion cap")
+    ap.add_argument("--limit", type=int, default=0,
+                    help="only bake the first N candidate pairs (0 = all)")
     args = ap.parse_args()
 
     mediums = ["air", "swim"] if args.medium == "both" else [args.medium]
@@ -141,17 +172,32 @@ def main() -> int:
             print("no travel nodes loaded", file=sys.stderr)
             return 1
         pairs = candidate_pairs(nodes, args.k)
+        if args.limit > 0:
+            pairs = pairs[:args.limit]
     print(f"{len(pairs)} candidate pairs, mediums={mediums}")
 
+    tasks = [(a, b, medium, args.cell, args.clearance, args.max_expansions)
+             for a, b in pairs for medium in mediums]
     records = []
-    for a, b in pairs:
-        resolver = MapResolver(a["map_id"])
-        for medium in mediums:
-            rec = bake_pair(resolver, a, b, medium, args.cell, args.clearance)
-            records.append(rec)
-            print(f"{a['id']}->{b['id']} {medium}: "
-                  f"{'OK' if rec['ok'] else 'FAIL'} pts={len(rec['points'])} "
-                  f"dist={rec['distance']} expanded={rec['expanded']} {rec['error']}")
+    if args.workers > 1 and len(tasks) > 1:
+        with ProcessPoolExecutor(max_workers=args.workers) as pool:
+            for rec in pool.map(_bake_task, tasks, chunksize=4):
+                records.append(rec)
+                print(f"{rec['from']}->{rec['to']} {rec['medium']}: "
+                      f"{'OK' if rec['ok'] else 'FAIL'} pts={len(rec['points'])} "
+                      f"dist={rec['distance']} expanded={rec['expanded']} {rec['error']}",
+                      flush=True)
+    else:
+        for a, b in pairs:
+            resolver = MapResolver(a["map_id"])
+            for medium in mediums:
+                rec = bake_pair(resolver, a, b, medium, args.cell, args.clearance,
+                                args.max_expansions)
+                records.append(rec)
+                print(f"{a['id']}->{b['id']} {medium}: "
+                      f"{'OK' if rec['ok'] else 'FAIL'} pts={len(rec['points'])} "
+                      f"dist={rec['distance']} expanded={rec['expanded']} {rec['error']}",
+                      flush=True)
     out = Path(args.out_dir)
     out.mkdir(parents=True, exist_ok=True)
     (out / f"{args.date}_playerbots_travelnode_3d.json").write_text(

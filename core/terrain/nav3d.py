@@ -208,6 +208,47 @@ class Nav3DSearch:
             off *= 2.0
         return math.inf
 
+    def _ceiling_z_exact(self, x: float, y: float, z: float) -> float:
+        off = 2.0
+        while off <= 300.0:
+            try:
+                hit = self.resolver.get_height(x, y, z + off, True, 400.0)
+            except Exception:
+                return math.inf
+            if hit > z + self.margin:
+                return hit
+            off *= 2.0
+        return math.inf
+
+    def _air_valid_exact(self, p: Point) -> bool:
+        """Same test as _air_valid, bypassing the rounded probe cache."""
+        x, y, z = p
+        try:
+            floor = self.resolver.get_height(x, y, z, True, 400.0)
+            ceiling = self._ceiling_z_exact(x, y, z)
+        except Exception:
+            return False
+        if floor <= VMAP_INVALID_HEIGHT_VALUE / 2:
+            return False
+        if z - floor < self.margin or ceiling - z < 2.5:
+            return False
+        hit_fn = getattr(self.resolver, "get_object_hit_pos", None)
+        if hit_fn is not None:
+            wc = self.wall_clearance
+            for dx, dy in ((1.0, 0.0), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0)):
+                try:
+                    if hit_fn(x, y, z, x + dx * wc, y + dy * wc, z)[0]:
+                        return False
+                except Exception:
+                    pass
+        try:
+            gh = self.resolver.get_grid_height(x, y)
+        except Exception:
+            gh = VMAP_INVALID_HEIGHT_VALUE
+        if gh > VMAP_INVALID_HEIGHT_VALUE / 2 and z < gh - 2.5:
+            return ceiling <= z + 300.0
+        return True
+
     def _air_valid(self, p: Point) -> bool:
         # Air volume between solid spans: floor below z and ceiling above
         # z, both with body clearance. This is the only test that rejects
@@ -366,10 +407,17 @@ class Nav3DSearch:
                 pass
         return True
 
-    def _final_valid(self, p: Point, medium: str) -> bool:
+    def _final_valid(self, p: Point, medium: str, exact: bool = False) -> bool:
         """Strict clearance used for the emitted path (C++ PathFloorSafe)."""
         if medium == "air":
             # Strict clearance against the floor, roof probe unchanged.
+            if exact:
+                try:
+                    floor = self.resolver.get_height(p[0], p[1], p[2], True, 400.0)
+                except Exception:
+                    return False
+                return floor > VMAP_INVALID_HEIGHT_VALUE / 2 \
+                    and p[2] - floor >= self.clearance and self._air_valid_exact(p)
             floor = self.floor_z(p[0], p[1], p[2])
             return floor > VMAP_INVALID_HEIGHT_VALUE / 2 and p[2] - floor >= self.clearance and self._air_valid(p)
         return self._swim_valid(p)
@@ -582,6 +630,15 @@ class Nav3DSearch:
                         smoothed = alt
                     else:
                         smoothed = [world_of(c) for c in cells]
+                # Final 1 yd audit. Raise/lift any air sample that only
+                # misses the strict floor clearance; anything that still
+                # clips a wall/ceiling rejects the route instead of
+                # emitting a path that fails the regression audit.
+                repaired, audit_ok = self._repair_final_path(smoothed, medium)
+                if not audit_ok:
+                    result.error = "final path failed strict clearance audit"
+                    return result
+                smoothed = repaired
                 result.ok, result.points = True, smoothed
                 result.distance = sum(_dist(smoothed[i - 1], smoothed[i])
                                       for i in range(1, len(smoothed)))
@@ -620,6 +677,45 @@ class Nav3DSearch:
                         heapq.heappush(open_heap, (tentative + self.weight * _heuristic(wp, goal), counter, nxt))
         result.error = "no path found"
         return result
+
+    def _repair_final_path(self, path: List[Point], medium: str):
+        """Audit emitted legs at 1 yd; lift air floor-clearance misses."""
+        current = list(path)
+        for _ in range(4):
+            out: List[Point] = [current[0]]
+            bad = False
+            for a, b in zip(current, current[1:]):
+                length = _dist(a, b)
+                steps = max(1, int(math.ceil(length)))
+                for i in range(1, steps + 1):
+                    t = i / steps
+                    p = (a[0] + (b[0] - a[0]) * t,
+                         a[1] + (b[1] - a[1]) * t,
+                         a[2] + (b[2] - a[2]) * t)
+                    if self._final_valid(p, medium, exact=True):
+                        if i == steps:
+                            out.append(b)
+                        continue
+                    bad = True
+                    if medium != "air" or not self._air_valid_exact(p):
+                        return path, False
+                    try:
+                        floor = self.resolver.get_height(p[0], p[1], p[2], True, 400.0)
+                    except Exception:
+                        return path, False
+                    if floor <= VMAP_INVALID_HEIGHT_VALUE / 2:
+                        return path, False
+                    lifted = (p[0], p[1], floor + self.clearance + 0.1)
+                    if not self._final_valid(lifted, medium, exact=True):
+                        return path, False
+                    if _dist(out[-1], lifted) > 1e-6:
+                        out.append(lifted)
+                    if i == steps and _dist(out[-1], b) > 1e-6:
+                        out.append(b)
+            if not bad:
+                return current, True
+            current = out
+        return path, False
 
     def _shortcut(self, path: List[Point],
                   valid: Callable[[Point], bool], dense: bool = False) -> List[Point]:
