@@ -73,13 +73,16 @@ class Nav3DSearch:
         self.weight = float(weight)
         self._floor_cache: dict = {}
         self._ground_cache: dict = {}
+        self._probe_cache: dict = {}
 
     # -- terrain queries (cached) -------------------------------------------------
 
     def floor_z(self, x: float, y: float, z: float) -> float:
         # Deep search: a cruise-altitude node can be hundreds of yards above
         # the floor below it; a 50yd window would reject every canyon crossing.
-        key = (round(x, 2), round(y, 2), round(z, 2))
+        # 0.5yd cache keys: heights change slowly, and segment samples
+        # otherwise each miss the cache and re-query the VMAP tree.
+        key = (round(x * 2) / 2, round(y * 2) / 2, round(z * 2) / 2)
         if key not in self._floor_cache:
             try:
                 self._floor_cache[key] = self.resolver.get_height(x, y, z, True, 400.0)
@@ -100,9 +103,15 @@ class Nav3DSearch:
         return self._ground_cache[key]
 
     def _lift_air(self, p: Point) -> Point:
-        ground = self.ground_z(p[0], p[1])
-        if ground > VMAP_INVALID_HEIGHT_VALUE / 2 and p[2] < ground + self.clearance + 1.0:
-            return (p[0], p[1], ground + self.clearance + 1.0)
+        # Floor BELOW the given z (get_floor_height semantics), not the
+        # highest obstruction: an endpoint inside a WMO cave must stay in
+        # the cave, not be lifted out through the roof.
+        try:
+            floor = self.resolver.get_height(p[0], p[1], p[2] + DEFAULT_COLLISION_HEIGHT, True, 50.0)
+        except Exception:
+            return p
+        if floor > VMAP_INVALID_HEIGHT_VALUE / 2 and p[2] < floor + self.clearance + 1.0:
+            return (p[0], p[1], floor + self.clearance + 1.0)
         return p
 
     def _sink_swim(self, p: Point) -> Optional[Point]:
@@ -125,13 +134,27 @@ class Nav3DSearch:
     # -- validity -----------------------------------------------------------------
 
     def _air_valid(self, p: Point) -> bool:
-        # ground_z is the highest obstruction (terrain or WMO roof) below
-        # 2000, cached per column: one query per (x, y), not one per cell.
-        # A node above it is clear air; below it the node is inside solid.
-        ground = self.ground_z(p[0], p[1])
-        if ground <= VMAP_INVALID_HEIGHT_VALUE / 2:
+        # Two probes: floor below the node (highest surface at or under z;
+        # inside a WMO cave that is the cave floor, not the roof) and a
+        # roof probe 2.5yd above (a surface there means the point is
+        # inside solid rock/WMO, however clear it is of the floor).
+        key = (round(p[0] * 2) / 2, round(p[1] * 2) / 2, round(p[2] * 2) / 2)
+        probe = self._probe_cache.get(key)
+        if probe is None:
+            try:
+                floor = self.resolver.get_height(p[0], p[1], p[2], True, 400.0)
+                roof = self.resolver.get_height(p[0], p[1], p[2] + 2.5, True, 50.0)
+            except Exception:
+                probe = (VMAP_INVALID_HEIGHT_VALUE, VMAP_INVALID_HEIGHT_VALUE)
+            else:
+                probe = (floor, roof)
+            self._probe_cache[key] = probe
+        floor, roof = probe
+        if floor <= VMAP_INVALID_HEIGHT_VALUE / 2:
             return False
-        return p[2] - ground >= self.margin
+        if roof > VMAP_INVALID_HEIGHT_VALUE / 2 and roof > p[2] + self.margin:
+            return False
+        return p[2] - floor >= self.margin
 
     def _swim_valid(self, p: Point) -> bool:
         liq = self.liquid(p[0], p[1], p[2])
@@ -160,8 +183,9 @@ class Nav3DSearch:
     def _final_valid(self, p: Point, medium: str) -> bool:
         """Strict clearance used for the emitted path (C++ PathFloorSafe)."""
         if medium == "air":
-            ground = self.ground_z(p[0], p[1])
-            return ground > VMAP_INVALID_HEIGHT_VALUE / 2 and p[2] - ground >= self.clearance
+            # Strict clearance against the floor, roof probe unchanged.
+            floor = self.floor_z(p[0], p[1], p[2])
+            return floor > VMAP_INVALID_HEIGHT_VALUE / 2 and p[2] - floor >= self.clearance and self._air_valid(p)
         return self._swim_valid(p)
 
     # -- public entry points -------------------------------------------------------
@@ -291,8 +315,8 @@ class Nav3DSearch:
                     # smoothed point below the strict 0.5 clearance. Lifting
                     # only ever increases clearance, so no re-validation needed.
                     smoothed = [smoothed[0]] + [
-                        (p[0], p[1], max(p[2], self.ground_z(p[0], p[1]) + self.clearance + 0.1))
-                        if self.ground_z(p[0], p[1]) > VMAP_INVALID_HEIGHT_VALUE / 2
+                        (p[0], p[1], max(p[2], self.floor_z(p[0], p[1], p[2]) + self.clearance + 0.1))
+                        if self.floor_z(p[0], p[1], p[2]) > VMAP_INVALID_HEIGHT_VALUE / 2
                         else p
                         for p in smoothed[1:-1]] + [smoothed[-1]]
                 result.ok, result.points = True, smoothed
