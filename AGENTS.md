@@ -209,6 +209,13 @@ aligned with the AzerothCore sources rather than with convenience shortcuts.
   fortress walls entirely (base legs wandered through "holes" that were the missing walls).
   Conventions for injecting/rebaking: see `.agents/plans/wg-navmesh-overlay/PLAN.md`
   (round 2) in the core repo.
+- Dynamic-object navmesh prior art (survey 2026-12-26, clones + `FINDINGS.md` in
+  `~/nas/aviroth-testrealm-data/navmesh-dynamic-objects-research/`): only TrinityCore
+  `master`/`cata_classic` rebuilds mmap tiles at runtime (`DynamicMMapTileBuilder`) for
+  destructible buildings/trapdoors/phaseable/siegeable MOs; cMaNGOS/vMaNGOS pre-bake
+  per-displayId transport navmeshes; everything else is static mmaps. No AzerothCore port
+  exists (the feature is absent from TC 3.3.5/`wotlk_classic`, AC's base, and AC lacks its
+  prerequisites — see the porting checklist in `FINDINGS.md`).
 
 ## Gotchas
 
