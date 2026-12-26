@@ -14,8 +14,13 @@ destination candidates that are:
 * also emitted for objectives that have no quest_poi row, using the
   synthetic PoiIdx 65535 and the objective index as key.
 
+* WMO-aware fallback snapping: bare ADT terrain under WMO geometry is snapped to a WMO-floor
+  navmesh polygon or rejected.
+
 Output: SQL rows for playerbots_quest_poi_z plus CSV/JSON reports.
-Run with --quests for a sample, --all for the complete bake.
+Run with --quests for a sample, --all for the complete bake. Pass --native-dir D to send geometry
+batches to the worldserver worker (`.playerbots poiz worker D` in game/console) instead of running
+the Python geometry workers.
 """
 
 from __future__ import annotations
@@ -35,6 +40,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "scripts"))
+
+from core.terrain.path_generator import PathGenerator, UnitProfile  # noqa: E402
 
 from quest_poi_z_sources import (  # noqa: E402
     EvidencePoint, QuestSourceData, QUEST_POI_SYNTHETIC_ID, OI_TURNIN, OI_EXPLORE,
@@ -242,10 +249,16 @@ class MapContext:
             liquid = lambda x, y, z: self.res.get_liquid_data(x, y, z, 2.03128)
         except Exception:
             liquid = None
+        self._pg_profile = UnitProfile(can_swim=True, can_fly=False, collision_height=2.03128)
+        self._pg_liquid = liquid
+        # 1024 expansions caps out inside multi-level WMO caves, so long
+        # walking routes to interior quest points returned partial paths.
+        # Keep the cheap cap first and retry with a deep budget only when the
+        # search actually hit the cap.
         self.pg = PathGenerator(
-            self.nav, filt=self.filter,
-            profile=UnitProfile(can_swim=True, can_fly=False, collision_height=2.03128),
+            self.nav, filt=self.filter, profile=self._pg_profile,
             liquid=liquid, max_nodes=1024)
+        self.pg_deep = None
         nodes = TRAVEL_NODES.get(map_id, [])
         self.nodes = []
         for (x, y, z, node_id) in nodes:
@@ -260,6 +273,7 @@ class MapContext:
         self.has_outdoor_nodes = any(n[3] for n in self.nodes)
         self.reach_cache = {}
         self.valid_cache = {}
+        self.reach_hints = defaultdict(list)
         self.is_oob = not self.nav.has_navmesh
         self.skip_reach = _SKIP_REACH
 
@@ -366,12 +380,62 @@ class MapContext:
         snap_cache[key] = res
         return res
 
+    def _vmap_floor_near(self, x, y, z, tol=4.0):
+        """Return the VMAP floor if the point stands on WMO geometry."""
+        try:
+            vm = self.res.get_vmap_data(x, y, z + min(tol, 3.0))
+        except Exception:
+            return None
+        if not vm:
+            return None
+        floor = getattr(vm, "floor_z", None)
+        if floor is None or floor <= -100000.0:
+            return None
+        return floor if abs(floor - z) <= tol else None
+
+    def _wmo_heights_above(self, x, y, z, max_height=200.0, max_hits=6):
+        """WMO surfaces above z at this XY, highest first."""
+        try:
+            tree = self.res._tree()
+        except Exception:
+            return []
+        if tree is None:
+            return []
+        hits = []
+        query_z = z + max_height
+        for _ in range(max_hits):
+            try:
+                h = tree.get_height(x, y, query_z, max_height + 5.0)
+            except Exception:
+                break
+            if h is None or not math.isfinite(h) or h <= z + 4.0:
+                break
+            hits.append(float(h))
+            query_z = h - 0.5
+        return hits
+
+    def _wmo_context(self, px, py, base, hits):
+        """True when WMO geometry sits above the terrain at or near this XY."""
+        if hits:
+            return True
+        for radius in (8.0, 16.0):
+            for i in range(8):
+                angle = i * math.pi / 4.0
+                hx = px + math.cos(angle) * radius
+                hy = py + math.sin(angle) * radius
+                if self._wmo_heights_above(hx, hy, base):
+                    return True
+        return False
+
     def snap_fallback_point(self, px, py):
         """Snap a POI outline/centroid XY to a valid navmesh point.
 
         Prefers the navmesh floor nearest the raw terrain surface (so a hub
         point above a cave does not pick the cave floor), but searches lower
         floors when no surface navmesh exists (interior/instance blobs).
+        When WMO geometry sits above the raw terrain (Stormwind, Orgrimmar,
+        ...), the bare terrain plane under the WMO is not a valid floor: snap
+        to a WMO-floor navmesh polygon instead, or reject the sample.
         """
         if self.is_oob:
             return None
@@ -392,15 +456,56 @@ class MapContext:
                     pref_z = h
             except Exception:
                 pass
-        z_guesses = []
         base = pref_z if pref_z is not None else 0.0
+        wmo_hits = self._wmo_heights_above(px, py, base) if pref_z is not None else []
+        wmo_context = pref_z is not None and self._wmo_context(px, py, base, wmo_hits)
+        if wmo_context:
+            z_guesses = []
+            for h in wmo_hits:
+                z_guesses.extend((h, h - 2.0, h + 1.0))
+            for off in (10.0, 20.0, 30.0, 45.0, 60.0, 90.0, 130.0, 180.0, 240.0, 320.0):
+                z_guesses.append(base + off)
+            for off in (0.0, -10.0, -40.0, -100.0, -200.0, -350.0):
+                z_guesses.append(base + off)
+            z_guesses.extend((0.0, 500.0))
+            ordered = []
+            seen_z = set()
+            for zc in sorted(z_guesses, key=lambda v: abs(v - base)):
+                zk = round(zc, 1)
+                if zk in seen_z:
+                    continue
+                seen_z.add(zk)
+                ordered.append(zc)
+            for zc in ordered:
+                for ext in ((8.0, 20.0, 8.0), (18.0, 45.0, 18.0), (35.0, 120.0, 35.0)):
+                    try:
+                        ref, closest = self.nav.find_nearest_poly((py, zc, px), ext, self.filter)
+                    except Exception:
+                        continue
+                    if not ref or closest is None:
+                        continue
+                    wx, wy, wz = closest[2], closest[0], closest[1]
+                    val = self.validate_point(wx, wy, wz)
+                    if val is None:
+                        continue
+                    vx, vy, vz, headroom = val
+                    if abs(vx - px) > 80.0 or abs(vy - py) > 80.0:
+                        continue
+                    # A bare terrain polygon under the WMO stays invalid even
+                    # when the navmesh has one.
+                    if self._vmap_floor_near(vx, vy, vz) is None:
+                        break
+                    cache[key] = (vx, vy, vz, headroom)
+                    return cache[key]
+            cache[key] = None
+            return None
+        z_guesses = []
         for off in (0.0, -10.0, -40.0, -100.0, -200.0, -350.0):
             z_guesses.append(base + off)
         if pref_z is not None:
             z_guesses.append(0.0)
             z_guesses.append(500.0)
         best = None
-        seen = set()
         for zc in z_guesses:
             for ext in ((8.0, 20.0, 8.0), (18.0, 45.0, 18.0), (35.0, 120.0, 35.0)):
                 try:
@@ -429,19 +534,19 @@ class MapContext:
         cache[key] = best[1] if best else None
         return cache[key]
 
-    def probe_path(self, ax, ay, az, bx, by, bz):
+    def _probe_once(self, pg, ax, ay, az, bx, by, bz, timeout):
         # Arm the timeout inside the try and disarm under SIG_IGN: a late
         # SIGALRM delivered while restoring the handler must never escape
         # probe_path and kill the worker (it did, on map 571).
         old = signal.signal(signal.SIGALRM, _alarm)
         try:
-            signal.setitimer(signal.ITIMER_REAL, _TIMEOUT)
+            signal.setitimer(signal.ITIMER_REAL, timeout)
             try:
-                ok = self.pg.calculate_path(ax, ay, az, bx, by, bz)
+                ok = pg.calculate_path(ax, ay, az, bx, by, bz)
             except _Timeout:
-                return None
+                return None, False
             except Exception:
-                return None
+                return None, False
         finally:
             try:
                 signal.signal(signal.SIGALRM, signal.SIG_IGN)
@@ -449,12 +554,13 @@ class MapContext:
                 signal.signal(signal.SIGALRM, old)
             except _Timeout:
                 pass
+        exceeded = bool(getattr(pg, "_max_nodes_exceeded", False))
         if not ok:
-            return None
-        ptype = int(self.pg.path_type)
-        pts = self.pg.path_points
+            return None, exceeded
+        ptype = int(pg.path_type)
+        pts = pg.path_points
         if not pts or len(pts) < 2:
-            return None
+            return None, exceeded
         end = pts[-1]
         # PATHFIND_INCOMPLETE=4, NOPATH=8, NOT_USING_PATH=16
         if ptype & (4 | 8 | 16):
@@ -463,11 +569,31 @@ class MapContext:
             # same water surface.
             if (ptype & 4) and not (ptype & (8 | 16)) and self.is_swim_point(bx, by, bz):
                 if math.hypot(end[0] - bx, end[1] - by) <= 8.0 and abs(end[2] - bz) <= 6.0:
-                    return True
-            return None
+                    return True, False
+            return None, exceeded
         if math.hypot(end[0] - bx, end[1] - by) > 3.0 or abs(end[2] - bz) > 6.0:
-            return None
-        return True
+            return None, exceeded
+        return True, False
+
+    def probe_path(self, ax, ay, az, bx, by, bz):
+        pkey = (round(ax, 1), round(ay, 1), round(az, 1),
+                round(bx, 1), round(by, 1), round(bz, 1))
+        probe_cache = self.reach_cache.setdefault("probe", {})
+        if pkey in probe_cache:
+            return True if probe_cache[pkey] else None
+        ok, exceeded = self._probe_once(self.pg, ax, ay, az, bx, by, bz, _TIMEOUT)
+        if ok is None and exceeded:
+            if self.pg_deep is None:
+                self.pg_deep = PathGenerator(
+                    self.nav, filt=self.filter, profile=self._pg_profile,
+                    liquid=self._pg_liquid, max_nodes=40000)
+            # Long cave routes need more time than a normal local probe.
+            ok, _ = self._probe_once(self.pg_deep, ax, ay, az, bx, by, bz, _TIMEOUT * 5.0)
+        result = bool(ok)
+        if len(probe_cache) > 250000:
+            probe_cache.clear()
+        probe_cache[pkey] = result
+        return True if result else None
 
     def nearest_nodes(self, x, y, z, k=4, outdoor_only=False):
         if not self.node_grid:
@@ -514,6 +640,27 @@ class MapContext:
                     return refs
         return refs
 
+    def _record_reach_hint(self, x, y, z):
+        cell = self.reach_hints[(int(math.floor(x / 128.0)), int(math.floor(y / 128.0)))]
+        for hx, hy, hz in cell:
+            if (hx - x) ** 2 + (hy - y) ** 2 + (hz - z) ** 2 < 16.0:
+                return
+        if len(cell) >= 16:
+            cell.pop(0)
+        cell.append((x, y, z))
+
+    def _nearby_reach_hints(self, x, y, z, limit=2):
+        cx, cy = int(math.floor(x / 128.0)), int(math.floor(y / 128.0))
+        found = []
+        for dx in (-1, 0, 1):
+            for dy in (-1, 0, 1):
+                for hx, hy, hz in self.reach_hints.get((cx + dx, cy + dy), ()):
+                    d = math.sqrt((hx - x) ** 2 + (hy - y) ** 2 + (hz - z) ** 2)
+                    if d <= 450.0:
+                        found.append((d, hx, hy, hz))
+        found.sort(key=lambda t: t[0])
+        return [(hx, hy, hz) for _, hx, hy, hz in found[:limit]]
+
     def is_reachable(self, x, y, z):
         key = (round(x, 1), round(y, 1), round(z, 1))
         if key in self.reach_cache.get("reach", {}):
@@ -527,6 +674,13 @@ class MapContext:
             return rc[key]
         outdoor_self = self.is_regular_outdoor(x, y, z)
         refs = []
+        if not outdoor_self:
+            # Reuse nearby already-verified points as short interior probes.
+            for hx, hy, hz in self._nearby_reach_hints(x, y, z, 2):
+                if self.probe_path(hx, hy, hz, x, y, z):
+                    rc[key] = (True, "hint")
+                    self._record_reach_hint(x, y, z)
+                    return rc[key]
         # Short local terrain probes first for outdoor points, then travel nodes.
         if outdoor_self:
             for tx, ty, tz in self._terrain_ref_candidates(x, y, z, max_refs=2):
@@ -535,14 +689,21 @@ class MapContext:
                 for d, n in self.nearest_nodes(x, y, z, k=3, outdoor_only=True):
                     refs.append((n[0], n[1], n[2], f"travel-outdoor:{n[4]}"))
         else:
+            # Interior / instance travel nodes first: a cave floor node is the
+            # right start for an interior point. Nearby outdoor nodes can sit
+            # above the cave roof and need a much longer search.
+            any_nodes = self.nearest_nodes(x, y, z, k=6, outdoor_only=False)
+            for d, n in any_nodes:
+                if not n[3]:
+                    refs.append((n[0], n[1], n[2], f"travel:{n[4]}"))
             if self.has_outdoor_nodes:
                 for d, n in self.nearest_nodes(x, y, z, k=4, outdoor_only=True):
                     refs.append((n[0], n[1], n[2], f"travel-outdoor:{n[4]}"))
             for tx, ty, tz in self._terrain_ref_candidates(x, y, z, max_refs=3):
                 refs.append((tx, ty, tz, "terrain"))
-            # Instances / maps without outdoor terrain: allow an any-node reference.
-            for d, n in self.nearest_nodes(x, y, z, k=2, outdoor_only=False):
-                refs.append((n[0], n[1], n[2], f"travel:{n[4]}"))
+            for d, n in any_nodes:
+                if n[3]:
+                    refs.append((n[0], n[1], n[2], f"travel:{n[4]}"))
         seen_ref = set()
         for rx, ry, rz, label in refs:
             rk = (round(rx, 1), round(ry, 1), round(rz, 1), label)
@@ -553,6 +714,7 @@ class MapContext:
                 continue
             if self.probe_path(rx, ry, rz, x, y, z):
                 rc[key] = (True, label)
+                self._record_reach_hint(x, y, z)
                 return rc[key]
         rc[key] = (False, "unreachable")
         return rc[key]
@@ -716,11 +878,11 @@ def _process_fallback(ctx: MapContext, key, map_id, poly):
     return rows, rejects
 
 
-def _process_task(task):
+def _process_task(task, ctx_override=None):
     kind = task[0]
     if kind == "clusters":
         _, key, map_id, raw_clusters, poly, fallback_enabled = task
-        ctx = _ctx(map_id)
+        ctx = ctx_override if ctx_override is not None else _ctx(map_id)
         rows = []
         rejects = []
         for cl in raw_clusters:
@@ -734,9 +896,143 @@ def _process_task(task):
         return rows, rejects
     if kind == "fallback":
         _, key, map_id, poly = task
-        ctx = _ctx(map_id)
+        ctx = ctx_override if ctx_override is not None else _ctx(map_id)
         return _process_fallback(ctx, key, map_id, poly)
     return [], []
+
+
+class NativeGeometryClient:
+    """File-queue client for the worldserver quest POI Z geometry worker."""
+
+    def __init__(self, directory):
+        self.directory = Path(directory)
+        self.directory.mkdir(parents=True, exist_ok=True)
+
+    def run(self, commands, timeout=600.0):
+        req = self.directory / "request.txt"
+        res = self.directory / "response.txt"
+        if res.exists():
+            res.unlink()
+        tmp = self.directory / "request.txt.tmp"
+        tmp.write_text("\n".join(commands) + "\n")
+        tmp.replace(req)
+        deadline = time.time() + timeout
+        while not res.exists():
+            if time.time() > deadline:
+                raise RuntimeError(
+                    "native geometry worker timed out; start it with "
+                    f".playerbots poiz worker {self.directory}")
+            time.sleep(0.02)
+        text = res.read_text()
+        res.unlink()
+        return text.splitlines()
+
+
+class PrefetchContext:
+    """Drop-in MapContext for one native batch (dry pass collects REACH keys)."""
+
+    def __init__(self, snaps, fallbacks, reach=None, collect=None):
+        self.snaps = snaps
+        self.fallbacks = fallbacks
+        self.reach = reach or {}
+        self.collect = collect
+
+    @staticmethod
+    def _k3(x, y, z):
+        return (round(float(x), 3), round(float(y), 3), round(float(z), 3))
+
+    def snap_to_navmesh(self, tx, ty, tz):
+        return self.snaps.get(self._k3(tx, ty, tz))
+
+    def snap_fallback_point(self, px, py):
+        key = (round(float(px), 3), round(float(py), 3))
+        return self.fallbacks.get(key)
+
+    def is_reachable(self, x, y, z):
+        key = self._k3(x, y, z)
+        if key in self.reach:
+            return self.reach[key]
+        if self.collect is not None:
+            self.collect.add(key)
+        return (False, "unreachable")
+
+
+def _parse_ok_float(line, count):
+    parts = line.split()
+    if not parts or parts[0] != "OK" or len(parts) < 1 + count:
+        return None
+    try:
+        return tuple(float(v) for v in parts[1:1 + count])
+    except ValueError:
+        return None
+
+
+def _native_process_map(map_id, map_tasks, client, log):
+    queries = []
+    snap_index = {}
+    fallback_index = {}
+    for task in map_tasks:
+        if task[0] == "clusters":
+            _, _key, _mid, raw_clusters, _poly, _fb = task
+            for cl in raw_clusters:
+                if int(cl[0][0]) != map_id:
+                    continue
+                ordered = sorted(cl, key=lambda p: (-int(p[5]),))
+                for p in ordered[:8]:
+                    if int(p[0]) != map_id:
+                        continue
+                    sk = PrefetchContext._k3(p[1], p[2], p[3])
+                    if sk not in snap_index:
+                        snap_index[sk] = len(queries)
+                        queries.append(f"SNAP {float(p[1]):.4f} {float(p[2]):.4f} {float(p[3]):.4f}")
+        elif task[0] == "fallback":
+            _, _key, _mid, poly = task
+            for px, py, _tag in _fallback_raw_samples(poly):
+                fk = (round(float(px), 3), round(float(py), 3))
+                if fk not in fallback_index:
+                    fallback_index[fk] = len(queries)
+                    queries.append(f"FALLBACK {float(px):.4f} {float(py):.4f}")
+
+    snaps = {}
+    fallbacks = {}
+    if queries:
+        lines = client.run([f"MAP {map_id}"] + queries)
+        if len(lines) != len(queries):
+            raise RuntimeError(f"native geometry response mismatch: {len(lines)} != {len(queries)}")
+        for key, idx in snap_index.items():
+            val = _parse_ok_float(lines[idx], 6)
+            snaps[key] = val
+        for key, idx in fallback_index.items():
+            val = _parse_ok_float(lines[idx], 4)
+            fallbacks[key] = val
+
+    dry_collect = set()
+    dry_ctx = PrefetchContext(snaps, fallbacks, collect=dry_collect)
+    for task in map_tasks:
+        _process_task(task, dry_ctx)
+
+    reach = {}
+    if dry_collect:
+        keys = sorted(dry_collect)
+        cmds = [f"MAP {map_id}"] + [f"REACH {x:.2f} {y:.2f} {z:.2f}" for x, y, z in keys]
+        lines = client.run(cmds)
+        if len(lines) != len(keys):
+            raise RuntimeError(f"native REACH response mismatch: {len(lines)} != {len(keys)}")
+        for key, line in zip(keys, lines):
+            parts = line.split()
+            if parts and parts[0] == "OK":
+                reach[key] = (True, " ".join(parts[1:]) or "native")
+            else:
+                reach[key] = (False, " ".join(parts[1:]) or "unreachable")
+
+    ctx = PrefetchContext(snaps, fallbacks, reach=reach)
+    rows, rejects = [], []
+    for task in map_tasks:
+        r, j = _process_task(task, ctx)
+        rows.extend(r)
+        rejects.extend(j)
+    log(f"native map {map_id}: tasks {len(map_tasks)} rows {len(rows)} rejects {len(rejects)}")
+    return rows, rejects
 
 
 # Main bake planning ---------------------------------------------------------
@@ -808,6 +1104,8 @@ def main() -> None:
     ap.add_argument("--plan-only", action="store_true")
     ap.add_argument("--resume", action="store_true",
                     help="reuse per-map checkpoint files in --out instead of re-baking them")
+    ap.add_argument("--native-dir", default="",
+                    help="use worldserver geometry worker watching this directory")
     args = ap.parse_args()
 
     t0 = time.time()
@@ -1016,7 +1314,22 @@ def main() -> None:
     # Execute in parallel map-chunk tasks.
     rows_out = []
     rejects_out = []
-    if args.workers <= 1:
+    if args.native_dir:
+        client = NativeGeometryClient(args.native_dir)
+        log("native geometry worker dir", args.native_dir)
+        for map_id, map_tasks in sorted(tasks.items()):
+            if args.resume:
+                loaded = _load_checkpoint(outdir, map_id)
+                if loaded is not None:
+                    rows_out.extend(loaded[0]); rejects_out.extend(loaded[1])
+                    log(f"map {map_id} resumed from checkpoint "
+                        f"({len(loaded[0])} rows, {len(loaded[1])} rejects)")
+                    continue
+            seg_start, rej_start = len(rows_out), len(rejects_out)
+            rows, rej = _native_process_map(map_id, map_tasks, client, log)
+            rows_out.extend(rows); rejects_out.extend(rej)
+            _write_checkpoint(outdir, map_id, rows_out[seg_start:], rejects_out[rej_start:])
+    elif args.workers <= 1:
         for map_id, map_tasks in sorted(tasks.items()):
             if args.resume:
                 loaded = _load_checkpoint(outdir, map_id)
